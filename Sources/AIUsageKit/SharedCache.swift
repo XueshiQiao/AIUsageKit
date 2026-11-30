@@ -186,6 +186,20 @@ enum SharedCache {
 
     // MARK: - 新鲜度与重置判定
 
+    /// 这个窗口参不参与「快照还能不能用、是不是刚过重置」的判断。所有这类判断只认这一处。
+    ///
+    /// Antigravity 的 Claude/GPT（3p）窗口一律不参与，不管它的重置时间是什么值。机主 2026-11-30 裁定：
+    /// 3p 额度在 Antigravity 里无关紧要。直接起因是没有 3p 额度的账号，Antigravity 把 3p 窗口的重置时间
+    /// 报成 1970-01-01，于是每次取数都像刚跨过重置点，两道零启动门控从不生效——当天一百三十多次真的启动了 agy，
+    /// 每次约 8 秒。3p 窗口照样留在结果和缓存文件里，应用想显示就显示；这里只管判断。
+    static func countsForResetDecisions(_ window: UsageWindow) -> Bool {
+        !Self.isAntigravityThirdPartyWindow(id: window.id)
+    }
+
+    static func isAntigravityThirdPartyWindow(id: String) -> Bool {
+        id.hasPrefix("antigravity.3p-")
+    }
+
     enum FreshnessEvaluation: Equatable {
         case fresh(age: TimeInterval, suppressedResetWindowID: String?)
         case stale(reason: String)
@@ -195,7 +209,7 @@ enum SharedCache {
     ///
     /// - 规则 1：`maxAge <= 0` 一律视为调用方要求强制刷新（`reason = "force_refresh"`）。
     /// - 规则 2：`age = max(0, now - storedAt)`，若 `age >= maxAge` 则过期。
-    /// - 规则 3（`justReset`）：若某个窗口存在 `resetsAt <= now`：
+    /// - 规则 3（`justReset`）：若某个参与判断的窗口（见 `countsForResetDecisions`）存在 `resetsAt <= now`：
     ///   - 如果 `storedAt < resetsAt` 且 `(lastAttemptAt ?? .distantPast) < resetsAt`，说明窗口刚跨过重置点且重置后还没试过，判定为过期（`window_reset:<id>`）；
     ///   - 如果 `storedAt >= resetsAt` 或 `lastAttemptAt >= resetsAt`，说明重置后已经取过（可能服务端还未翻页仍返回旧 `resetsAt`），抑制重复击穿，并在日志里标注 `suppressedResetWindowID`。
     static func evaluate(
@@ -221,7 +235,7 @@ enum SharedCache {
 
         var suppressedID: String?
         let lastAttempt = record.lastAttemptAt ?? storedAt
-        for w in record.windows {
+        for w in record.windows where Self.countsForResetDecisions(w) {
             guard let resetsAt = w.resetsAt, resetsAt <= now else { continue }
             if storedAt < resetsAt && lastAttempt < resetsAt {
                 return .stale(reason: "window_reset(\(w.id))")
@@ -432,16 +446,24 @@ enum SharedCache {
         var windows: [UsageWindow] = []
         for def in definitions {
             guard let obj = quota[def.key] as? [String: Any] else { continue }
+            // 3p 桶不参与「这份状态行能不能用」的判断（见 `countsForResetDecisions`）：
+            // 它的用量或重置时间不合法、已过重置，都只让这个窗口少一项数据，不让整份状态行落空。
+            let decides = !Self.isAntigravityThirdPartyWindow(id: def.id)
             let rem = (obj["remaining_fraction"] as? NSNumber)?.doubleValue
                 ?? (obj["remainingFraction"] as? NSNumber)?.doubleValue
-            guard let remaining = rem, remaining.isFinite, remaining >= 0, remaining <= 1.5 else {
+            let remaining = rem.flatMap { $0.isFinite && $0 >= 0 && $0 <= 1.5 ? $0 : nil }
+            if decides, remaining == nil {
                 return .miss(reason: "invalid_fraction(\(def.id))")
             }
-            let used = max(0, ((1.0 - min(1.0, remaining)) * 100.0).rounded())
+            let used = remaining.map { max(0, ((1.0 - min(1.0, $0)) * 100.0).rounded()) }
             let resetStr = (obj["reset_time"] as? String) ?? (obj["resetTime"] as? String)
-            let resetDate = resetStr.flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) }
-            // 只要状态行中存在的任一桶缺少合法重置时间或已跨过重置时间，整份状态行视为跨周期陈旧快照，拒绝采用。
-            guard let resetDate, resetDate > now else {
+            let parsedReset = resetStr.flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) }
+            if decides, parsedReset == nil {
+                return .miss(reason: "invalid_reset(\(def.id))")
+            }
+            let resetDate = UsageWindow.plausibleResetDate(parsedReset)
+            // 只要参与判断的任一桶已跨过重置时间，整份状态行视为跨周期陈旧快照，拒绝采用。
+            if decides, let resetDate, resetDate <= now {
                 return .miss(reason: "reset_passed(\(def.id))")
             }
             windows.append(UsageWindow(
@@ -454,8 +476,9 @@ enum SharedCache {
                 windowSeconds: def.seconds
             ))
         }
-        // 至少要有基础的 4 个窗口（Gemini + 3P）才算有效快照。
-        guard windows.count >= 4 else {
+        // Gemini 的 5 小时和每周两个桶都在才算有效快照；3p 桶有没有都不影响。
+        let ids = Set(windows.map(\.id))
+        guard ids.contains("antigravity.gemini-5h"), ids.contains("antigravity.gemini-weekly") else {
             return .miss(reason: "insufficient_buckets(\(windows.count))")
         }
         let trigger = withinWindow ? "fresh" : "newer_than_cache"
@@ -530,9 +553,9 @@ enum SharedCache {
             return .bypass(reason: "empty_cache")
         }
 
-        // 条件 A：所有非 nil 的 window.resetsAt > now
+        // 条件 A：参与判断的窗口（见 `countsForResetDecisions`，不含 3p）里，所有非 nil 的 resetsAt > now
         var nextResetIn: TimeInterval?
-        for window in usage.windows {
+        for window in usage.windows where Self.countsForResetDecisions(window) {
             guard let resetsAt = window.resetsAt else { continue }
             if resetsAt <= now {
                 return .bypass(reason: "reset_passed(window=\(window.id))")

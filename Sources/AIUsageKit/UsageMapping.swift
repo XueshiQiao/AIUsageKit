@@ -68,7 +68,7 @@ enum UsageMapping {
                 group: nil,
                 kind: kind,
                 usedPercent: window.usedPercent,
-                resetsAt: window.resetsAt,
+                resetsAt: UsageWindow.plausibleResetDate(window.resetsAt),
                 windowSeconds: window.windowMinutes.map { TimeInterval($0) * 60 }))
         }
     }
@@ -92,7 +92,8 @@ enum UsageMapping {
             group: self.group(provider: provider, title: named.title, kind: kind),
             kind: kind,
             usedPercent: named.usageKnown ? named.window.usedPercent : nil,
-            resetsAt: named.window.resetsAt,
+            // Antigravity 没有 3p 额度的账号，这里会原样透传 1970；见 `plausibleResetDate`。
+            resetsAt: UsageWindow.plausibleResetDate(named.window.resetsAt),
             windowSeconds: named.window.windowMinutes.map { TimeInterval($0) * 60 })
     }
 

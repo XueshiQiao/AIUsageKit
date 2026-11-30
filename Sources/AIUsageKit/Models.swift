@@ -40,7 +40,7 @@ public struct UsageWindow: Codable, Equatable, Sendable, Identifiable {
     public let kind: Kind
     /// 已用百分比 0–100。厂商没给出用量时为 nil（不要当成 0 或 100 显示）。
     public let usedPercent: Double?
-    /// 下次重置时间。
+    /// 下次重置时间。厂商给的是不可能的时间（如 Unix 纪元 1970-01-01）时为 nil，见 `plausibleResetDate`。
     public let resetsAt: Date?
     /// 窗口长度（秒）。5 小时 = 18000，每周 = 604800。
     public let windowSeconds: TimeInterval?
@@ -57,6 +57,39 @@ public struct UsageWindow: Codable, Equatable, Sendable, Identifiable {
         self.resetsAt = resetsAt
         self.windowSeconds = windowSeconds
     }
+
+    // 解码也要过一遍 `plausibleResetDate`：旧版本已经把 1970 写进了共享缓存文件，
+    // 不在读回时纠正，就得等下一次真实取数覆盖那份文件，在这之前门控照样每次都判「已过重置」。
+    // 应用自己解码 `ProviderUsage` / `UsageWindow` 时也走这里，看到的结论和库内一致。
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decode(String.self, forKey: .id),
+            title: try c.decode(String.self, forKey: .title),
+            group: try c.decodeIfPresent(String.self, forKey: .group),
+            kind: try c.decode(Kind.self, forKey: .kind),
+            usedPercent: try c.decodeIfPresent(Double.self, forKey: .usedPercent),
+            resetsAt: Self.plausibleResetDate(try c.decodeIfPresent(Date.self, forKey: .resetsAt)),
+            windowSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .windowSeconds))
+    }
+
+    /// 早于 2000-01-01 的重置时间一律当作「没有重置时间」。
+    ///
+    /// 没有 Claude/GPT 额度的 Antigravity 账号，`3p-5h` / `3p-weekly` 两个桶的重置时间是 Unix 纪元
+    /// `1970-01-01T00:00:00Z`（`reset_in_seconds` 为 0）：状态行文件里是这样，CodexBar 走 HTTPS 也原样透传。
+    /// 它的意思是「这个窗口没有重置时间」，不是「早就重置过了」；当成真实时间的话，`isPastReset` 永远为真，
+    /// 应用会把这个窗口显示成「已过重置、数据过期」。
+    /// 门控那边已经不看 3p 窗口了（`SharedCache.countsForResetDecisions`），这里是另一道保险：
+    /// 窗口进入 AIUsageKit 的三个入口（CodexBar 映射、状态行解析、解码缓存文件）都过一遍这里，
+    /// 哪个窗口带着这种时间进来，库内的判断和读缓存的应用看到的都是 nil。
+    /// 公开的 `init` 不改写传入值：调用方自己构造的窗口，传什么就是什么。
+    static func plausibleResetDate(_ date: Date?) -> Date? {
+        guard let date, date >= Self.earliestPlausibleReset else { return nil }
+        return date
+    }
+
+    /// 2000-01-01T00:00:00Z。
+    static let earliestPlausibleReset = Date(timeIntervalSince1970: 946_684_800)
 
     /// 当前窗口里时间已经过去的百分比 0–100。
     ///

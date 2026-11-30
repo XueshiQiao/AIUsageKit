@@ -616,3 +616,259 @@ struct AntigravityHardeningTests {
         #expect(await cancelledFlag.get() == true)
     }
 }
+
+/// 没有 Claude/GPT 额度的 Antigravity 账号，3p 两个桶的重置时间是 1970-01-01（Unix 纪元）。
+/// 3p 窗口不参与任何「快照能不能用、是否刚过重置」的判断（机主 2026-11-30 裁定），
+/// 1970 本身也当作「没有重置时间」；两者都不能让门控每次都真的启动 agy。
+struct EpochResetTimeTests {
+    static let epoch = "1970-01-01T00:00:00Z"
+
+    func makeTempDir() -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AIUsageKitEpochTests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func iso(_ date: Date) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f.string(from: date)
+    }
+
+    /// 按 Antigravity 实际写出的样子造一份状态行：Gemini 两个桶是真实时间，3p 两个桶是 1970。
+    func writeStatusLine(to url: URL, mtime: Date, gemini5hReset: String, geminiWeeklyReset: String) throws {
+        let json = """
+        {"plan_tier":"Google AI Pro","quota":{
+         "gemini-5h":{"remaining_fraction":0.78,"reset_time":"\(gemini5hReset)","reset_in_seconds":16547},
+         "gemini-weekly":{"remaining_fraction":0.94,"reset_time":"\(geminiWeeklyReset)","reset_in_seconds":603347},
+         "3p-5h":{"remaining_fraction":1,"reset_time":"\(Self.epoch)","reset_in_seconds":0},
+         "3p-weekly":{"remaining_fraction":1,"reset_time":"\(Self.epoch)","reset_in_seconds":0}}}
+        """
+        try Data(json.utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: url.path)
+    }
+
+    /// 旧版本写下的缓存文件原样：3p 两个窗口的 `resetsAt` 是 1970。
+    func writeOldDiskRecord(base: URL, storedAt: Date, geminiReset: Date) throws {
+        let json = """
+        {"fetchedAt":"\(self.iso(storedAt))","fetchedBy":"aiusage:1","lastAttemptAt":"\(self.iso(storedAt))",
+         "plan":"Google AI Pro","provider":"antigravity","source":"antigravity.cli-https","storedAt":"\(self.iso(storedAt))",
+         "windows":[
+          {"group":"Gemini","id":"antigravity.gemini-5h","kind":"session","resetsAt":"\(self.iso(geminiReset))",
+           "title":"Gemini 5-hour","usedPercent":22,"windowSeconds":18000},
+          {"group":"Gemini","id":"antigravity.gemini-weekly","kind":"weekly","resetsAt":"\(self.iso(geminiReset.addingTimeInterval(86400)))",
+           "title":"Gemini weekly","usedPercent":6,"windowSeconds":604800},
+          {"group":"Claude/GPT","id":"antigravity.3p-5h","kind":"session","resetsAt":"\(Self.epoch)",
+           "title":"Claude/GPT 5-hour","usedPercent":0,"windowSeconds":18000},
+          {"group":"Claude/GPT","id":"antigravity.3p-weekly","kind":"weekly","resetsAt":"\(Self.epoch)",
+           "title":"Claude/GPT weekly","usedPercent":0,"windowSeconds":604800}]}
+        """
+        let url = SharedCache.cacheFileURL(for: .antigravity, baseDirectory: base)
+        try Data(json.utf8).write(to: url)
+    }
+
+    @Test func impossibleResetTimesBecomeNil() throws {
+        #expect(UsageWindow.plausibleResetDate(nil) == nil)
+        #expect(UsageWindow.plausibleResetDate(Date(timeIntervalSince1970: 0)) == nil)
+        #expect(UsageWindow.plausibleResetDate(Date(timeIntervalSince1970: -1)) == nil)
+        #expect(UsageWindow.plausibleResetDate(Date(timeIntervalSince1970: 946_684_799)) == nil)
+        let real = Date(timeIntervalSince1970: 1_790_000_000)
+        #expect(UsageWindow.plausibleResetDate(real) == real)
+
+        // 解码出来的窗口：1970 变 nil，isPastReset 为 false；真实时间原样保留。
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode([UsageWindow].self, from: Data("""
+        [{"id":"a","title":"a","kind":"session","resetsAt":"\(Self.epoch)","windowSeconds":18000},
+         {"id":"b","title":"b","kind":"session","resetsAt":"\(self.iso(real))","windowSeconds":18000}]
+        """.utf8))
+        #expect(decoded[0].resetsAt == nil)
+        #expect(decoded[0].isPastReset() == false)
+        #expect(decoded[1].resetsAt == real)
+    }
+
+    @Test func codexBarMappingTurnsEpochIntoNil() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let s = try decoder.decode(UsageSnapshot.self, from: Data("""
+        {"updatedAt":"2026-11-30T13:00:00Z",
+         "extraRateWindows":[
+          {"id":"antigravity-quota-summary-gemini-5h","title":"Gemini 5-hour","usageKnown":true,
+           "window":{"usedPercent":22,"windowMinutes":300,"resetsAt":"2026-11-30T18:35:41Z"}},
+          {"id":"antigravity-quota-summary-3p-5h","title":"Claude/GPT 5-hour","usageKnown":true,
+           "window":{"usedPercent":0,"windowMinutes":300,"resetsAt":"\(Self.epoch)"}},
+          {"id":"antigravity-quota-summary-3p-weekly","title":"Claude/GPT weekly","usageKnown":true,
+           "window":{"usedPercent":0,"windowMinutes":10080,"resetsAt":"\(Self.epoch)"}}
+         ]}
+        """.utf8))
+        let windows = UsageMapping.windows(for: .antigravity, snapshot: s)
+        #expect(windows.map(\.id) == ["antigravity.gemini-5h", "antigravity.3p-5h", "antigravity.3p-weekly"])
+        #expect(windows[0].resetsAt != nil)
+        #expect(windows[1].resetsAt == nil)
+        #expect(windows[2].resetsAt == nil)
+    }
+
+    @Test func statusLineGateAcceptsEpochButStillRejectsRealPastReset() throws {
+        let base = self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let now = Date()
+        let url = base.appendingPathComponent("statusline.json")
+
+        try self.writeStatusLine(
+            to: url, mtime: now.addingTimeInterval(-10),
+            gemini5hReset: self.iso(now.addingTimeInterval(3600)),
+            geminiWeeklyReset: self.iso(now.addingTimeInterval(86400)))
+        switch SharedCache.evaluateAntigravityStatusLine(maxAge: 240, fileURL: url, now: now) {
+        case let .hit(usage, _, _):
+            #expect(usage.windows.count == 4)
+            #expect(usage.window(id: "antigravity.3p-5h")?.resetsAt == nil)
+            #expect(usage.window(id: "antigravity.3p-weekly")?.resetsAt == nil)
+            #expect(usage.window(id: "antigravity.3p-5h")?.usedPercent == 0)
+            #expect(usage.window(id: "antigravity.gemini-5h")?.resetsAt != nil)
+        case let .miss(reason):
+            Issue.record("epoch 重置时间不该让状态行落空：\(reason)")
+        }
+
+        // 真实的、已经过去的重置时间照样整份拒绝。
+        try self.writeStatusLine(
+            to: url, mtime: now.addingTimeInterval(-10),
+            gemini5hReset: self.iso(now.addingTimeInterval(-5)),
+            geminiWeeklyReset: self.iso(now.addingTimeInterval(86400)))
+        guard case let .miss(reason) = SharedCache.evaluateAntigravityStatusLine(maxAge: 240, fileURL: url, now: now) else {
+            Issue.record("已过的真实重置时间必须拒绝")
+            return
+        }
+        #expect(reason == "reset_passed(antigravity.gemini-5h)")
+    }
+
+    @Test func oldDiskRecordWithEpochIsReadBackAsNilAndPassesBothGates() async throws {
+        let base = self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let now = Date()
+        let storedAt = now.addingTimeInterval(-600)
+        try self.writeOldDiskRecord(base: base, storedAt: storedAt, geminiReset: now.addingTimeInterval(3600))
+
+        let record = SharedCache.readRecord(for: .antigravity, baseDirectory: base)
+        #expect(record?.windows.count == 4)
+        #expect(record?.windows.first { $0.id == "antigravity.3p-5h" }?.resetsAt == nil)
+        #expect(record?.windows.first { $0.id == "antigravity.3p-weekly" }?.resetsAt == nil)
+        #expect(record?.windows.first { $0.id == "antigravity.gemini-5h" }?.resetsAt != nil)
+
+        // 闲置门控：不再因 3p 窗口报 reset_passed，而是复用缓存；下次重置按 Gemini 的真实时间算。
+        switch SharedCache.evaluateIdleAntigravityCache(record, maxAge: 240, activityURLs: [], now: now) {
+        case let .reuse(_, _, _, _, nextResetIn):
+            #expect(abs((nextResetIn ?? 0) - 3600) < 2)
+        case let .bypass(reason):
+            Issue.record("epoch 重置时间不该穿透闲置门控：\(reason)")
+        }
+
+        // 普通新鲜度判定（规则 3）也不把 1970 当成刚重置。
+        // 落盘的时间去掉了小数秒，age 不是正好 600，只比较结论。
+        guard case let .fresh(_, suppressed) = SharedCache.evaluate(record, maxAge: 3600, now: now) else {
+            Issue.record("epoch 重置时间不该让缓存判为过期")
+            return
+        }
+        #expect(suppressed == nil)
+
+        // 端到端：状态行不存在、缓存是旧版本写的，轮询一次不启动 agy。
+        let cliCalls = Counter()
+        let usage = try await AIUsage.fetchCoordinated(
+            .antigravity,
+            maxAge: 240,
+            timeout: 20,
+            baseDirectory: base,
+            statusLineURL: base.appendingPathComponent("missing-statusline.json"),
+            antigravityActivityURLs: [],
+            liveFetcher: {
+                await cliCalls.increment()
+                return ProviderUsage(
+                    provider: .antigravity, plan: nil, accountEmail: nil,
+                    windows: [], fetchedAt: Date(), source: "antigravity.cli-https")
+            })
+        #expect(await cliCalls.value() == 0)
+        #expect(usage.window(id: "antigravity.3p-5h")?.resetsAt == nil)
+        let log = try String(contentsOf: base.appendingPathComponent("logs/usage.log"), encoding: .utf8)
+        #expect(log.contains("IDLE_REUSE"))
+        #expect(!log.contains("reset_passed"))
+    }
+
+    @Test func thirdPartyWindowWithRealLookingPastResetIsIgnoredByEveryDecision() throws {
+        let base = self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let now = Date()
+        let pastReset = self.iso(now.addingTimeInterval(-60))
+
+        // 状态行：3p 两个桶 60 秒前「重置」，Gemini 都在未来 -> 仍然命中，3p 照样出现在结果里。
+        let url = base.appendingPathComponent("statusline.json")
+        let json = """
+        {"plan_tier":"Google AI Pro","quota":{
+         "gemini-5h":{"remaining_fraction":0.78,"reset_time":"\(self.iso(now.addingTimeInterval(3600)))"},
+         "gemini-weekly":{"remaining_fraction":0.94,"reset_time":"\(self.iso(now.addingTimeInterval(86400)))"},
+         "3p-5h":{"remaining_fraction":0.5,"reset_time":"\(pastReset)"},
+         "3p-weekly":{"remaining_fraction":0.9,"reset_time":"\(pastReset)"}}}
+        """
+        try Data(json.utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-10)], ofItemAtPath: url.path)
+        switch SharedCache.evaluateAntigravityStatusLine(maxAge: 240, fileURL: url, now: now) {
+        case let .hit(usage, _, _):
+            #expect(usage.windows.count == 4)
+            #expect(usage.window(id: "antigravity.3p-5h")?.usedPercent == 50)
+            #expect(usage.window(id: "antigravity.3p-5h")?.resetsAt != nil)
+        case let .miss(reason):
+            Issue.record("3p 桶的重置时间不该让状态行落空：\(reason)")
+        }
+
+        // 缓存记录：3p 两个窗口的重置时间在 storedAt 之后、now 之前（规则 3 本来会判「刚重置」）。
+        let storedAt = now.addingTimeInterval(-600)
+        let windows = [
+            UsageWindow(id: "antigravity.gemini-5h", title: "Gemini 5-hour", group: "Gemini", kind: .session,
+                        usedPercent: 22, resetsAt: now.addingTimeInterval(3600), windowSeconds: 18000),
+            UsageWindow(id: "antigravity.gemini-weekly", title: "Gemini weekly", group: "Gemini", kind: .weekly,
+                        usedPercent: 6, resetsAt: now.addingTimeInterval(86400), windowSeconds: 604_800),
+            UsageWindow(id: "antigravity.3p-5h", title: "Claude/GPT 5-hour", group: "Claude/GPT", kind: .session,
+                        usedPercent: 50, resetsAt: now.addingTimeInterval(-60), windowSeconds: 18000),
+            UsageWindow(id: "antigravity.3p-weekly", title: "Claude/GPT weekly", group: "Claude/GPT", kind: .weekly,
+                        usedPercent: 10, resetsAt: now.addingTimeInterval(-60), windowSeconds: 604_800),
+        ]
+        SharedCache.writeSuccess(
+            ProviderUsage(provider: .antigravity, plan: "Google AI Pro", accountEmail: nil,
+                          windows: windows, fetchedAt: storedAt, source: "antigravity.cli-https"),
+            now: storedAt, baseDirectory: base)
+        let record = SharedCache.readRecord(for: .antigravity, baseDirectory: base)
+        #expect(record?.windows.count == 4) // 3p 照样写进缓存文件
+
+        switch SharedCache.evaluateIdleAntigravityCache(record, maxAge: 240, activityURLs: [], now: now) {
+        case let .reuse(_, _, _, _, nextResetIn):
+            #expect(abs((nextResetIn ?? 0) - 3600) < 2)
+        case let .bypass(reason):
+            Issue.record("3p 窗口不该穿透闲置门控：\(reason)")
+        }
+
+        guard case let .fresh(_, suppressed) = SharedCache.evaluate(record, maxAge: 3600, now: now) else {
+            Issue.record("3p 窗口不该让缓存判为刚重置")
+            return
+        }
+        #expect(suppressed == nil)
+    }
+
+    @Test func realPastResetStillCountsAsPassed() throws {
+        let base = self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let now = Date()
+        let storedAt = now.addingTimeInterval(-600)
+        // Gemini 5 小时窗口在 5 秒前重置，3p 仍是 1970：拦下来的必须是 Gemini，不是 3p。
+        try self.writeOldDiskRecord(base: base, storedAt: storedAt, geminiReset: now.addingTimeInterval(-5))
+        let record = SharedCache.readRecord(for: .antigravity, baseDirectory: base)
+
+        #expect(record?.windows.first { $0.id == "antigravity.gemini-5h" }?.isPastReset(at: now) == true)
+        guard case let .bypass(reason) = SharedCache.evaluateIdleAntigravityCache(
+            record, maxAge: 240, activityURLs: [], now: now)
+        else {
+            Issue.record("已过的真实重置时间必须穿透闲置门控")
+            return
+        }
+        #expect(reason == "reset_passed(window=antigravity.gemini-5h)")
+        #expect(SharedCache.evaluate(record, maxAge: 3600, now: now) == .stale(reason: "window_reset(antigravity.gemini-5h)"))
+    }
+}
