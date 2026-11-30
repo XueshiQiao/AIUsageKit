@@ -2,8 +2,8 @@
   "originHash" : "9508a17e199f0bbf27cc58e896444dc9e119e5bd11f908032989975b3a94adbd",
   "pins" : [
     {
-      "identity" : "codexbar-v0.79.0",
-      "kind" : "localSourceControl",
+      "identity" : "codexbar",
+      "kind" : "remoteSourceControl",
       "location" : "https://github.com/steipete/CodexBar.git",
       "state" : {
         "revision" : "b49d42eb53bbf79785b344492d594760dd163eac"
