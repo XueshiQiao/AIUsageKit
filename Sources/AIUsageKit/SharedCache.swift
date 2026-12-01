@@ -83,6 +83,8 @@ enum SharedCache {
         var retryAfter: Date?
         /// 最近一次失败的分类码（仅限 `"failed"` / `"timeout"` / `"busy"`，不含任何错误详情文本）。
         var lastErrorKind: String?
+        /// Antigravity 快照属于 agy 的哪个账号（`AgyAccount.tag`，邮箱摘要，不是邮箱）。旧版本不写这个字段，读到会忽略。
+        var accountTag: String? = nil
 
         var hasSnapshot: Bool {
             self.storedAt != nil && self.fetchedAt != nil && self.source != nil
@@ -90,7 +92,7 @@ enum SharedCache {
 
         func toProviderUsage() -> ProviderUsage? {
             guard let fetchedAt, let source, self.storedAt != nil else { return nil }
-            return ProviderUsage(
+            var usage = ProviderUsage(
                 provider: self.provider,
                 plan: self.plan,
                 accountEmail: nil,
@@ -98,6 +100,8 @@ enum SharedCache {
                 fetchedAt: fetchedAt,
                 source: source
             )
+            usage.accountTag = self.accountTag
+            return usage
         }
     }
 
@@ -132,7 +136,8 @@ enum SharedCache {
             fetchedBy: UsageLogger.processTag,
             lastAttemptAt: now,
             retryAfter: nil,
-            lastErrorKind: nil
+            lastErrorKind: nil,
+            accountTag: usage.accountTag
         )
         Self.writeRecord(record, for: usage.provider, baseDirectory: baseDirectory)
     }
@@ -401,9 +406,14 @@ enum SharedCache {
     }
 
     /// 第 1 层快路评估：读取 `/tmp/agy_statusline_input.json` 并产出详细命中/未命中原因供可观测性日志统计。
+    /// - Parameters:
+    ///   - currentAccountTag: agy 当前账号（`AgyAccount.current()`）。状态行是正在运行的某个会话写的，那个会话可能还在用
+    ///     切换前的账号；和当前账号不一致就不用。不知道当前账号时退而比较 `cachedAccountTag`，两者都不知道就不比较。
     static func evaluateAntigravityStatusLine(
         maxAge: TimeInterval = 120,
         cachedStoredAt: Date? = nil,
+        cachedAccountTag: String? = nil,
+        currentAccountTag: String? = nil,
         fileURL: URL = defaultAntigravityStatusLineURL,
         now: Date = Date()
     ) -> StatusLineEvaluation {
@@ -425,6 +435,12 @@ enum SharedCache {
               let quota = parsed["quota"] as? [String: Any]
         else {
             return .miss(reason: "invalid_json")
+        }
+
+        let statusLineTag = (parsed["email"] as? String).flatMap { $0.isEmpty ? nil : AgyAccount.tag(email: $0) }
+        if let expected = currentAccountTag ?? cachedAccountTag {
+            guard let statusLineTag else { return .miss(reason: "no_account") }
+            guard statusLineTag == expected else { return .miss(reason: "other_account") }
         }
 
         let rawPlan = (parsed["plan_tier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -482,7 +498,7 @@ enum SharedCache {
             return .miss(reason: "insufficient_buckets(\(windows.count))")
         }
         let trigger = withinWindow ? "fresh" : "newer_than_cache"
-        let usage = ProviderUsage(
+        var usage = ProviderUsage(
             provider: .antigravity,
             plan: plan,
             accountEmail: nil,
@@ -490,6 +506,7 @@ enum SharedCache {
             fetchedAt: mtime,
             source: "antigravity.statusline-file"
         )
+        usage.accountTag = statusLineTag
         return .hit(usage: usage, trigger: trigger, fileAge: fileAge)
     }
 
@@ -533,10 +550,13 @@ enum SharedCache {
     }
 
     /// 第 2 层闲置「零启动」门控评估，产出详细复用指标或穿透原因（供 `IDLE_REUSE` / `LIVE_SPAWN_REASON` 打点）。
+    /// - Parameter currentAccountTag: agy 当前账号。切换账号之后 agy 闲着，旧账号的快照不能再当成新的；
+    ///   快照没有账号标识（旧版本写的）也不复用。不知道当前账号时不比较。
     static func evaluateIdleAntigravityCache(
         _ record: DiskRecord?,
         maxAge: TimeInterval,
         activityURLs: [URL] = defaultAntigravityActivityURLs,
+        currentAccountTag: String? = nil,
         now: Date = Date()
     ) -> IdleGateEvaluation {
         guard maxAge > 0 else {
@@ -551,6 +571,10 @@ enum SharedCache {
         }
         guard record.source != "antigravity.offline", !usage.windows.isEmpty else {
             return .bypass(reason: "empty_cache")
+        }
+        if let currentAccountTag {
+            guard let recordTag = record.accountTag else { return .bypass(reason: "account_unknown") }
+            guard recordTag == currentAccountTag else { return .bypass(reason: "account_switched") }
         }
 
         // 条件 A：参与判断的窗口（见 `countsForResetDecisions`，不含 3p）里，所有非 nil 的 resetsAt > now

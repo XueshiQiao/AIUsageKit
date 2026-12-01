@@ -4,7 +4,7 @@ import Foundation
 /// 兜底清理：不信任 `claude` / `agy` / `grok` 会按时退出。
 ///
 /// 只动**本进程直接启动的**、可执行文件名在名单里的子进程，杀掉它所在的整个进程组
-/// （CodexBar 启动这些命令时会让每个子进程自成一组，所以它们派生的 `caffeinate`、MCP 服务等也一起清掉）。
+/// （`Subprocess` 启动这些命令时让每个子进程自成一组，所以它们派生的 language server 等也一起清掉）。
 /// 绝不碰本进程自己所在的进程组。
 enum ChildReaper {
     /// 各家对应的可执行文件名（`proc_bsdinfo.pbi_name` / `pbi_comm`）。

@@ -1,11 +1,10 @@
-import CodexBarCore
 import Foundation
 
-/// 取各家 AI 订阅的真实用量。底层是 CodexBarCore，这里做四件事：
-/// 1. 每家走哪条取数路径写死（见 `route(for:)`），不碰浏览器 Cookie、不读 Claude Code 的钥匙串；
+/// 取各家 AI 订阅的真实用量。每家都只问它自己的命令行，凭证和刷新都交给命令行：
+/// 1. 每家一条写死的取数路径（`ClaudeProbe` / `AntigravityProbe` / `GrokProbe`），不碰浏览器 Cookie、不读任何登录凭证；
 /// 2. 跨进程共享缓存 + Per-Provider `flock` 互斥锁 + `DistributedNotificationCenter` 广播，多个 App 同时运行时只刷一次；
-/// 3. 把 CodexBar 的数据整理成统一的 `UsageWindow` 列表；
-/// 4. 屏蔽 CodexBarCore 的接口变化 —— 它升级改了签名，只改这个文件。
+/// 3. 把结果整理成统一的 `UsageWindow` 列表。
+/// 同目录下 `rust/` 是可以互换的 Rust 实现（同样的缓存文件、锁和通知）；为什么每家这样读见 `docs/investigation-provider-probes.md`。
 public enum AIUsage {
     /// 跨进程共享缓存默认有效期（秒）：180 秒（3 分钟）。
     /// 当多个 App 各自定时轮询时，只要距离上一次任一进程成功写入未超过 `maxAge`（且无窗口刚过 `resetsAt`），直接 0ms 复用磁盘缓存。
@@ -143,12 +142,15 @@ public enum AIUsage {
         baseDirectory: URL?,
         statusLineURL: URL? = nil,
         antigravityActivityURLs: [URL]? = nil,
+        agyLogDirectory: URL? = nil,
         liveFetcher: @Sendable @escaping () async throws -> ProviderUsage
     ) async throws -> ProviderUsage {
         let resolvedStatusLineURL = statusLineURL
             ?? (baseDirectory == nil ? SharedCache.defaultAntigravityStatusLineURL : nil)
         let resolvedActivityURLs = antigravityActivityURLs
             ?? (baseDirectory == nil ? SharedCache.defaultAntigravityActivityURLs : [])
+        let resolvedAgyLogDirectory = agyLogDirectory
+            ?? (baseDirectory == nil ? AgyAccount.defaultLogDirectory : nil)
         let requestStart = Date()
         UsageLogger.log(
             provider,
@@ -258,12 +260,18 @@ public enum AIUsage {
             // 3c. Antigravity 第 1 层快路：本地状态行快照（/tmp/agy_statusline_input.json）
             // 状态行在 max(maxAge, 300) 秒内、或比缓存 storedAt 更新，且所有桶均未过重置时间时，0ms 直接采纳并落盘广播。
             var statuslineMissReason = "not_checked"
+            // agy 当前账号：两道门控都只认当前账号的数据（见 `AgyAccount`）。
+            let currentAgyAccount = provider == .antigravity
+                ? resolvedAgyLogDirectory.flatMap { AgyAccount.current(logDirectory: $0, now: afterLockNow) }
+                : nil
             if provider == .antigravity {
                 if let statusLineURL = resolvedStatusLineURL {
                     let slEvalStart = Date()
                     switch SharedCache.evaluateAntigravityStatusLine(
                         maxAge: maxAge,
                         cachedStoredAt: record?.storedAt,
+                        cachedAccountTag: record?.accountTag,
+                        currentAccountTag: currentAgyAccount,
                         fileURL: statusLineURL,
                         now: afterLockNow
                     ) {
@@ -332,6 +340,7 @@ public enum AIUsage {
                     record,
                     maxAge: maxAge,
                     activityURLs: resolvedActivityURLs,
+                    currentAccountTag: currentAgyAccount,
                     now: afterLockNow
                 ) {
                 case let .reuse(idleUsage, cacheAge, summaryDelta, latestFile, nextResetIn):
@@ -465,7 +474,7 @@ public enum AIUsage {
         } catch let error as AIUsageError where error.isTimeout || error.isBusy {
             throw error
         } catch {
-            // CodexBar 里 Grok 的 billing 请求写死 3 秒超时，几家同时取、或网络慢时偶尔会超时，重试一次基本都能过；
+            // Grok 的账单请求很快，偶尔在几家同时取、或网络慢时失败，重试一次基本都能过；
             // 仅对 Grok 重试，避免 Antigravity / Claude 出错时重复冷启动重量级子进程。
             guard provider == .grok else {
                 throw error
@@ -499,7 +508,7 @@ public enum AIUsage {
             timeout: timeout,
             reapNames: [ChildReaper.executableName(for: provider)]
         ) {
-            try await self.fetchUnbounded(provider)
+            try await self.fetchUnbounded(provider, timeout: timeout)
         }
     }
 
@@ -551,64 +560,25 @@ public enum AIUsage {
         }
     }
 
-    // MARK: - 底层 CodexBarCore 取数
-
-    private struct Route {
-        let id: UsageProvider
-        let sourceMode: ProviderSourceMode
-    }
+    // MARK: - 底层取数
 
     /// 每家固定走的路径。都是调各家自己的命令行，凭据和 token 刷新都交给它们：
-    /// - Claude：后台起 `claude`，发 `/usage` 读结果。不读钥匙串、不弹窗。
-    /// - Antigravity：调 `agy`（`agy -p /usage` 或复用已运行的 agy 本地服务）。
-    /// - Grok：起 `grok agent stdio`，调 `_x.ai/billing`。
-    private static func route(for provider: AIProvider) -> Route {
-        switch provider {
-        case .claude: Route(id: .claude, sourceMode: .cli)
-        case .antigravity: Route(id: .antigravity, sourceMode: .cli)
-        case .grok: Route(id: .grok, sourceMode: .cli)
-        }
-    }
-
-    private static func fetchUnbounded(_ provider: AIProvider) async throws -> ProviderUsage {
-        let route = self.route(for: provider)
-        let browser = BrowserDetection()
+    /// - Claude：`claude` 的 `get_usage` 控制请求（`ClaudeProbe`）；
+    /// - Antigravity：`agy -p /usage`（`AntigravityProbe`），只在两道零启动门控都没拦住时运行；
+    /// - Grok：`grok agent stdio` 上的 `_x.ai/billing`（`GrokProbe`）。
+    private static func fetchUnbounded(_ provider: AIProvider, timeout: TimeInterval) async throws -> ProviderUsage {
         let env = self.environment()
-        let context = ProviderFetchContext(
-            runtime: .cli,
-            sourceMode: route.sourceMode,
-            includeCredits: false,
-            webTimeout: 20,
-            webDebugDumpHTML: false,
-            verbose: false,
-            env: env,
-            settings: nil,
-            fetcher: UsageFetcher(),
-            // Claude 的取数器自己也带一份环境变量（起 `claude` 子进程用），要和上面保持一致。
-            claudeFetcher: ClaudeUsageFetcher(browserDetection: browser, environment: env, runtime: .cli),
-            browserDetection: browser)
-
-        // background：任何可能弹窗（钥匙串等）的路径都会被跳过，而不是打断用户。
-        let outcome = await ProviderInteractionContext.$current.withValue(.background) {
-            await ProviderDescriptorRegistry.descriptor(for: route.id).fetchOutcome(context: context)
+        let usage: ProviderUsage = switch provider {
+        case .claude:
+            try await ClaudeProbe.fetch(environment: env, previousPlan: SharedCache.readRecord(for: .claude)?.plan)
+        case .antigravity:
+            try await AntigravityProbe.fetch(environment: env, timeout: timeout)
+        case .grok:
+            try await GrokProbe.fetch(environment: env, timeout: timeout)
         }
-
-        switch outcome.result {
-        case let .success(result):
-            let usage = result.usage
-            let mapped = ProviderUsage(
-                provider: provider,
-                plan: usage.loginMethod(for: route.id),
-                accountEmail: usage.accountEmail(for: route.id),
-                windows: UsageMapping.windows(for: provider, snapshot: usage),
-                fetchedAt: usage.updatedAt,
-                source: result.strategyID)
-            let existingCachedCount = SharedCache.readRecord(for: provider)?.windows.count ?? 0
-            try Self.validateLiveUsage(mapped, preservedCachedCount: existingCachedCount, baseDirectory: nil)
-            return mapped
-        case let .failure(error):
-            throw AIUsageError(provider: provider, message: error.localizedDescription)
-        }
+        let existingCachedCount = SharedCache.readRecord(for: provider)?.windows.count ?? 0
+        try Self.validateLiveUsage(usage, preservedCachedCount: existingCachedCount, baseDirectory: nil)
+        return usage
     }
 
     /// 拒绝把不含真实配额的离线会话计数兜底（`antigravity.offline`）或空窗口当成成功快照覆写磁盘缓存，并记录拦截日志。

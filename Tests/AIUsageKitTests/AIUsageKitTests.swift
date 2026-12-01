@@ -1,4 +1,3 @@
-import CodexBarCore
 import Darwin
 import Foundation
 import Testing
@@ -33,58 +32,6 @@ struct ElapsedPercentTests {
     @Test func missingDataGivesNil() {
         #expect(self.window(seconds: nil, resetsAt: self.reset).elapsedPercent() == nil)
         #expect(self.window(seconds: 3600, resetsAt: nil).elapsedPercent() == nil)
-    }
-}
-
-struct MappingTests {
-    func snapshot(_ json: String) throws -> UsageSnapshot {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(UsageSnapshot.self, from: Data(json.utf8))
-    }
-
-    @Test func antigravityUsesAllGroupsIncludingArgon() throws {
-        let s = try self.snapshot("""
-        {"updatedAt":"2026-10-22T14:00:00Z",
-         "primary":{"usedPercent":34,"windowMinutes":10080,"resetsAt":"2026-10-27T06:55:44Z"},
-         "secondary":{"usedPercent":57,"windowMinutes":10080,"resetsAt":"2026-10-28T10:52:59Z"},
-         "extraRateWindows":[
-          {"id":"antigravity-quota-summary-gemini-5h","title":"Gemini 5-hour","usageKnown":true,
-           "window":{"usedPercent":3,"windowMinutes":300,"resetsAt":"2026-10-22T19:29:07Z"}},
-          {"id":"antigravity-quota-summary-gemini-weekly","title":"Gemini weekly","usageKnown":true,
-           "window":{"usedPercent":34,"windowMinutes":10080,"resetsAt":"2026-10-27T06:55:44Z"}},
-          {"id":"antigravity-quota-summary-3p-5h","title":"Claude/GPT 5-hour","usageKnown":true,
-           "window":{"usedPercent":23,"windowMinutes":300,"resetsAt":"2026-10-22T19:11:39Z"}},
-          {"id":"antigravity-quota-summary-3p-weekly","title":"Claude/GPT weekly","usageKnown":true,
-           "window":{"usedPercent":57,"windowMinutes":10080,"resetsAt":"2026-10-28T10:52:59Z"}},
-          {"id":"antigravity-quota-summary-argon-weekly","title":"Gemini 4 Argon weekly","usageKnown":false,
-           "window":{"usedPercent":0,"windowMinutes":10080,"resetsAt":"2026-10-28T00:00:00Z"}}
-         ]}
-        """)
-        let windows = UsageMapping.windows(for: .antigravity, snapshot: s)
-        #expect(windows.map(\.id) == [
-            "antigravity.gemini-5h", "antigravity.gemini-weekly",
-            "antigravity.3p-5h", "antigravity.3p-weekly", "antigravity.argon-weekly",
-        ])
-        #expect(windows[0].group == "Gemini" && windows[0].kind == .session)
-        #expect(windows[3].group == "Claude/GPT" && windows[3].kind == .weekly)
-        #expect(windows[4].group == "Gemini 4 Argon")
-        #expect(windows[4].usedPercent == nil) // usageKnown=false 不能当 0% 显示
-    }
-
-    @Test func claudeSessionWeeklyAndScopedModel() throws {
-        let s = try self.snapshot("""
-        {"updatedAt":"2026-10-22T14:00:00Z",
-         "primary":{"usedPercent":1,"windowMinutes":300,"resetsAt":"2026-10-22T15:10:00Z"},
-         "secondary":{"usedPercent":11,"windowMinutes":10080,"resetsAt":"2026-10-29T04:00:00Z"},
-         "extraRateWindows":[
-          {"id":"claude-weekly-scoped-fable","title":"Fable only","usageKnown":true,
-           "window":{"usedPercent":40,"windowMinutes":10080,"resetsAt":"2026-10-29T04:00:00Z"}}
-         ]}
-        """)
-        let windows = UsageMapping.windows(for: .claude, snapshot: s)
-        #expect(windows.map(\.id) == ["claude.session", "claude.weekly", "claude.weekly.fable"])
-        #expect(windows[2].group == "Fable" && windows[2].usedPercent == 40)
     }
 }
 
@@ -688,21 +635,15 @@ struct EpochResetTimeTests {
         #expect(decoded[1].resetsAt == real)
     }
 
-    @Test func codexBarMappingTurnsEpochIntoNil() throws {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let s = try decoder.decode(UsageSnapshot.self, from: Data("""
-        {"updatedAt":"2026-11-30T13:00:00Z",
-         "extraRateWindows":[
-          {"id":"antigravity-quota-summary-gemini-5h","title":"Gemini 5-hour","usageKnown":true,
-           "window":{"usedPercent":22,"windowMinutes":300,"resetsAt":"2026-11-30T18:35:41Z"}},
-          {"id":"antigravity-quota-summary-3p-5h","title":"Claude/GPT 5-hour","usageKnown":true,
-           "window":{"usedPercent":0,"windowMinutes":300,"resetsAt":"\(Self.epoch)"}},
-          {"id":"antigravity-quota-summary-3p-weekly","title":"Claude/GPT weekly","usageKnown":true,
-           "window":{"usedPercent":0,"windowMinutes":10080,"resetsAt":"\(Self.epoch)"}}
-         ]}
-        """.utf8))
-        let windows = UsageMapping.windows(for: .antigravity, snapshot: s)
+    @Test func agyReportTurnsEpochIntoNil() throws {
+        let report = """
+        {"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.78,"reset_time":"2026-11-30T18:35:41Z"}]},
+          {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"\(Self.epoch)"},
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"\(Self.epoch)"}]}]}}}
+        """
+        let windows = try AntigravityProbe.parseReport(Data(report.utf8), now: Date()).windows
         #expect(windows.map(\.id) == ["antigravity.gemini-5h", "antigravity.3p-5h", "antigravity.3p-weekly"])
         #expect(windows[0].resetsAt != nil)
         #expect(windows[1].resetsAt == nil)
@@ -870,5 +811,309 @@ struct EpochResetTimeTests {
         }
         #expect(reason == "reset_passed(window=antigravity.gemini-5h)")
         #expect(SharedCache.evaluate(record, maxAge: 3600, now: now) == .stale(reason: "window_reset(antigravity.gemini-5h)"))
+    }
+}
+
+// MARK: - Claude：get_usage 控制请求（ClaudeProbe）
+
+struct ClaudeProbeTests {
+    /// 结构取自 2026-12-01 claude 2.1.333 的真实回答，数值和账号相关字段已替换。
+    static let reply = """
+    {"type":"system","subtype":"init","session_id":"s"}
+    {"type":"control_response","response":{"subtype":"success","request_id":"aiusage","response":{"subscription_type":"max","rate_limits_available":true,"behaviors":null,"session":{},"rate_limits":{"five_hour":{"utilization":22,"resets_at":"2026-12-01T04:00:00.648483+00:00"},"seven_day":{"utilization":50,"resets_at":"2026-12-02T21:00:00.648503+00:00"},"model_scoped":[{"display_name":"Fable","utilization":18,"resets_at":"2026-12-02T20:59:59.648668+00:00"}],"tangelo":null,"amber_cistern":null}}}}
+    """
+
+    @Test func parsesReplyIntoTheSameWindowIdsAsBefore() throws {
+        let reply = try ClaudeProbe.parseReply(Data(Self.reply.utf8))
+        let at = Date(timeIntervalSince1970: 1_796_000_000)
+        let usage = try ClaudeProbe.usage(
+            rateLimits: reply.rateLimits, plan: ClaudeProbe.planName(reply.subscriptionType),
+            fetchedAt: at, source: ClaudeProbe.source, requireModelRows: false)
+        #expect(usage.plan == "Max")
+        #expect(usage.source == "claude.get-usage")
+        #expect(usage.fetchedAt == at)
+        #expect(usage.windows.map(\.id) == ["claude.session", "claude.weekly", "claude.weekly.fable"])
+        #expect(usage.windows.map(\.title) == ["5-hour", "Weekly", "Fable only"])
+        #expect(usage.window(id: "claude.weekly.fable")?.group == "Fable")
+        #expect(usage.window(id: "claude.session")?.usedPercent == 22)
+        #expect(usage.window(id: "claude.session")?.windowSeconds == 18000)
+        #expect(usage.window(id: "claude.weekly")?.kind == .weekly)
+        let reset = try #require(usage.window(id: "claude.session")?.resetsAt)
+        #expect(abs(reset.timeIntervalSince1970 - 1_796_097_600.648483) < 0.001)
+    }
+
+    @Test func modelRowsComeFromLimitsWhenModelScopedIsMissing() throws {
+        // claude 自己的缓存（~/.claude.json）里没有 model_scoped，只有 limits。
+        let cache: [String: Any] = [
+            "five_hour": ["utilization": 5, "resets_at": "2026-12-01T04:00:00+00:00"],
+            "seven_day": ["utilization": 40, "resets_at": "2026-12-02T21:00:00+00:00"],
+            "limits": [
+                ["kind": "session", "percent": 5, "resets_at": "2026-12-01T04:00:00+00:00"],
+                ["kind": "weekly_scoped", "percent": 9, "resets_at": "2026-12-02T20:59:59+00:00",
+                 "scope": ["model": ["display_name": "Opus 4"]]],
+            ],
+        ]
+        let usage = try ClaudeProbe.usage(
+            rateLimits: cache, plan: nil, fetchedAt: Date(), source: ClaudeProbe.cacheSource, requireModelRows: true)
+        #expect(usage.windows.map(\.id) == ["claude.session", "claude.weekly", "claude.weekly.opus-4"])
+        #expect(usage.window(id: "claude.weekly.opus-4")?.usedPercent == 9)
+    }
+
+    @Test func cacheWithoutAnyModelRowsIsNotTrusted() {
+        let cache: [String: Any] = [
+            "five_hour": ["utilization": 5, "resets_at": "2026-12-01T04:00:00+00:00"],
+            "seven_day": ["utilization": 40, "resets_at": "2026-12-02T21:00:00+00:00"],
+        ]
+        #expect(throws: AIUsageError.self) {
+            try ClaudeProbe.usage(
+                rateLimits: cache, plan: nil, fetchedAt: Date(), source: ClaudeProbe.cacheSource,
+                requireModelRows: true)
+        }
+        // 启动 claude 拿到的回答不要求一定有单模型额度（有的套餐就是没有）。
+        #expect((try? ClaudeProbe.usage(
+            rateLimits: cache, plan: nil, fetchedAt: Date(), source: ClaudeProbe.source,
+            requireModelRows: false))?.windows.count == 2)
+    }
+
+    @Test func anyModelTurnIsAFailureNotAResult() {
+        let turn = Self.reply + "\n" + #"{"type":"assistant","message":{"model":"claude-fable-5-2","content":[]}}"#
+        #expect(throws: AIUsageError.self) { try ClaudeProbe.parseReply(Data(turn.utf8)) }
+        let result = Self.reply + "\n" + #"{"type":"result","subtype":"success","num_turns":1}"#
+        #expect(throws: AIUsageError.self) { try ClaudeProbe.parseReply(Data(result.utf8)) }
+        let synthetic = Self.reply + "\n" + #"{"type":"assistant","message":{"model":"<synthetic>"}}"#
+        #expect((try? ClaudeProbe.parseReply(Data(synthetic.utf8))) != nil)
+    }
+
+    @Test func noPlanLimitsIsAFailure() {
+        let none = #"{"type":"control_response","response":{"subtype":"success","request_id":"aiusage","response":{"rate_limits_available":false,"rate_limits":null}}}"#
+        #expect(throws: AIUsageError.self) { try ClaudeProbe.parseReply(Data(none.utf8)) }
+        let other = #"{"type":"control_response","response":{"subtype":"success","request_id":"someone-else","response":{"rate_limits_available":true,"rate_limits":{}}}}"#
+        #expect(throws: AIUsageError.self) { try ClaudeProbe.parseReply(Data(other.utf8)) }
+    }
+
+    @Test func claudeCacheIsOnlyTrustedForTheSignedInAccount() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aiusage-claude-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent(".claude.json")
+        func write(cacheAccount: String, signedIn: String) throws {
+            let json = """
+            {"oauthAccount":{"accountUuid":"\(signedIn)"},
+             "cachedUsageUtilization":{"fetchedAtMs":1796000000000,"accountUuid":"\(cacheAccount)",
+              "utilization":{"five_hour":{"utilization":1,"resets_at":"2026-12-01T04:00:00.1+00:00"},
+                             "seven_day":{"utilization":2,"resets_at":"2026-12-02T21:00:00.2+00:00"}}}}
+            """
+            try Data(json.utf8).write(to: url)
+        }
+        try write(cacheAccount: "a", signedIn: "a")
+        let cache = try #require(ClaudeProbe.readClaudeCache(configURL: url))
+        #expect(cache.fetchedAt == Date(timeIntervalSince1970: 1_796_000_000))
+        try write(cacheAccount: "a", signedIn: "b")
+        #expect(ClaudeProbe.readClaudeCache(configURL: url) == nil)
+        #expect(ClaudeProbe.claudeConfigURL(environment: ["CLAUDE_CONFIG_DIR": "/x"]).path == "/x/.claude.json")
+    }
+
+    @Test func sameReadingComparesExactResetTimes() {
+        let a: [String: Any] = ["five_hour": ["resets_at": "t1.648483"], "seven_day": ["resets_at": "t2"]]
+        let b: [String: Any] = ["five_hour": ["resets_at": "t1.826931"], "seven_day": ["resets_at": "t2"]]
+        #expect(ClaudeProbe.sameReading(a, a))
+        #expect(!ClaudeProbe.sameReading(a, b))
+    }
+
+    @Test func childEnvironmentSkipsWhatItCanAndKeepsFreshReads() {
+        let env = ClaudeProbe.childEnvironment(from: [
+            "PATH": "/bin", "CLAUDECODE": "1", "ANTHROPIC_API_KEY": "k",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        ])
+        #expect(env["PATH"] == "/bin")
+        #expect(env["CLAUDECODE"] == nil)
+        #expect(env["ANTHROPIC_API_KEY"] == nil)
+        #expect(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == nil)
+        #expect(env["DISABLE_TELEMETRY"] == "1")
+        #expect(env["DISABLE_AUTOUPDATER"] == "1")
+        #expect(ClaudeProbe.arguments.contains("--disable-slash-commands"))
+        #expect(ClaudeProbe.requestLine.contains("\"skip_behaviors\":true"))
+    }
+
+    @Test func slugsMatchTheOldIds() {
+        #expect(ClaudeProbe.slug("Fable") == "fable")
+        #expect(ClaudeProbe.slug("Opus 4") == "opus-4")
+        #expect(ClaudeProbe.slug("Sonnet 4.5") == "sonnet-4-5")
+        #expect(ClaudeProbe.planName("pro") == "Pro")
+        #expect(ClaudeProbe.planName(nil) == nil)
+    }
+}
+
+// MARK: - Antigravity（agy -p /usage）与 Grok（grok agent stdio）
+
+struct AntigravityProbeTests {
+    /// 结构取自 2026-12-01 agy 1.5.20 的真实输出，数值和说明文字已替换。
+    static let report = """
+    {"conversation_id":"","status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},
+     "command":{"name":"usage","data":{"groups":[
+      {"name":"Gemini Models","buckets":[
+        {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.3472771942615509,"reset_time":"2026-12-03T22:00:40Z"},
+        {"id":"gemini-5h","window":"5h","remaining_fraction":0.9241616725921631,"reset_time":"2026-12-01T04:30:04Z"},
+        {"id":"gemini-argon-wtu-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-03T22:00:40Z"}]},
+      {"name":"Claude and GPT models","buckets":[
+        {"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
+        {"id":"new-bucket","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-03T22:00:40Z"}]}]}}}
+    """
+
+    @Test func reportMapsToTheExistingIdsAndTitles() throws {
+        let u = try AntigravityProbe.parseReport(Data(Self.report.utf8), now: Date())
+        #expect(u.source == "antigravity.cli")
+        #expect(u.plan == nil)
+        #expect(u.window(id: "antigravity.gemini-weekly")?.usedPercent == 65)
+        #expect(u.window(id: "antigravity.gemini-5h")?.usedPercent == 8)
+        #expect(u.window(id: "antigravity.gemini-5h")?.title == "Gemini 5-hour")
+        #expect(u.window(id: "antigravity.argon-weekly")?.group == "Gemini 4 Argon")
+        #expect(u.window(id: "antigravity.3p-5h")?.group == "Claude/GPT")
+        #expect(u.window(id: "antigravity.new-bucket")?.title == "Claude/GPT weekly")
+        #expect(u.window(id: "antigravity.new-bucket")?.usedPercent == 75)
+    }
+
+    @Test func modelTurnsAndFailuresAreErrors() {
+        let turn = #"{"status":"SUCCESS","num_turns":1,"command":{"name":"usage","data":{"groups":[]}}}"#
+        #expect(throws: AIUsageError.self) { try AntigravityProbe.parseReport(Data(turn.utf8), now: Date()) }
+        let signedOut = #"{"status":"ERROR","response":"Please sign in"}"#
+        #expect(throws: AIUsageError.self) { try AntigravityProbe.parseReport(Data(signedOut.utf8), now: Date()) }
+        let empty = #"{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[]}}}"#
+        #expect(throws: AIUsageError.self) { try AntigravityProbe.parseReport(Data(empty.utf8), now: Date()) }
+    }
+}
+
+struct GrokProbeTests {
+    @Test func billingAnswerBecomesTheWeeklyWindow() throws {
+        // grok 1.0.92，2026-12-01 的真实回答（数值已替换）。
+        let out = """
+        {"jsonrpc":"2.0","id":0,"result":{}}
+        {"jsonrpc":"2.0","method":"_x.ai/announcements/update","params":{}}
+        {"jsonrpc":"2.0","id":1,"result":{"config":{"creditUsagePercent":19.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-11-24T02:41:47.979+00:00","end":"2026-12-01T02:41:47.979+00:00"},"prepaidBalance":{"val":0}},"subscription_tier":"SuperGrok"}}
+        """
+        let answer = try #require(GrokProbe.answer(in: Data(out.utf8)))
+        let u = try GrokProbe.parseBilling(try #require(answer["result"] as? [String: Any]), now: Date())
+        #expect(u.plan == "SuperGrok")
+        #expect(u.source == "grok.cli")
+        #expect(u.windows.map(\.id) == ["grok.weekly"])
+        #expect(u.windows[0].title == "Weekly")
+        #expect(u.windows[0].usedPercent == 19)
+        #expect(u.windows[0].windowSeconds == 604_800)
+        #expect(abs((u.windows[0].resetsAt?.timeIntervalSince1970 ?? 0) - 1_796_092_907.979) < 0.01)
+        #expect(throws: AIUsageError.self) { try GrokProbe.parseBilling(["config": [String: Any]()], now: Date()) }
+    }
+}
+
+// MARK: - agy 账号（AgyAccount）：状态行和缓存只认当前账号
+
+struct AgyAccountTests {
+    static let a = "user@example.com"
+    static let b = "other@example.com"
+
+    func tempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aiusage-agy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test func tagIsTheSameDigestAsRust() {
+        // python3: hashlib.sha256(" User@Example.com ".strip().lower().encode()).hexdigest()[:16]
+        #expect(AgyAccount.tag(email: " User@Example.com ") == "b4c9a289323b21a0")
+        #expect(AgyAccount.tag(email: Self.a) == AgyAccount.tag(email: "USER@example.com"))
+        #expect(AgyAccount.tag(email: Self.a) != AgyAccount.tag(email: Self.b))
+    }
+
+    @Test func lastAuthTakesTheLatestLineAndItsTime() throws {
+        let log = """
+        I1201 09:27:53.847105      39 server.go:2812] Starting language server process with pid 11032
+        I1201 09:27:53.911750       1 server_oauth.go:221] applyAuthResult: email=\(Self.b), authMethod=consumer, quotaProject=
+        I1201 11:02:00.000001       1 server_oauth.go:221] applyAuthResult: email=\(Self.a), authMethod=consumer, quotaProject=
+        """
+        let modified = try #require(ISO8601DateFormatter().date(from: "2026-12-01T06:00:00Z"))
+        let auth = try #require(AgyAccount.lastAuth(in: log, fileModified: modified))
+        #expect(auth.tag == AgyAccount.tag(email: Self.a))
+        #expect(Calendar(identifier: .gregorian).component(.hour, from: auth.at) == 11)
+        #expect(AgyAccount.lastAuth(in: "nothing here", fileModified: modified) == nil)
+    }
+
+    @Test func currentIsTheMostRecentLoginAcrossRecentLogs() throws {
+        let dir = try self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // 一个长时间运行的会话（日志最近还在写，但登录行很早），和一个后来启动、登录了另一个账号的。
+        try Data("I1201 08:00:00.000000 1 x.go:1] applyAuthResult: email=\(Self.b), authMethod=consumer\n".utf8)
+            .write(to: dir.appendingPathComponent("cli-20261127_093414.log"))
+        try Data("I1201 12:21:30.678628 1 x.go:1] applyAuthResult: email=\(Self.a), authMethod=consumer\n".utf8)
+            .write(to: dir.appendingPathComponent("cli-20261201_122130.log"))
+        try Data("unrelated".utf8).write(to: dir.appendingPathComponent("other.txt"))
+        #expect(AgyAccount.current(logDirectory: dir) == AgyAccount.tag(email: Self.a))
+        #expect(AgyAccount.current(logDirectory: dir.appendingPathComponent("missing")) == nil)
+    }
+
+    func statusLine(email: String, in dir: URL) throws -> URL {
+        let reset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let url = dir.appendingPathComponent("sl.json")
+        try Data("""
+        {"email":"\(email)","plan_tier":"Google AI Pro","quota":{
+          "gemini-5h":{"remaining_fraction":0.9,"reset_time":"\(reset)"},
+          "gemini-weekly":{"remaining_fraction":0.5,"reset_time":"\(reset)"}}}
+        """.utf8).write(to: url)
+        return url
+    }
+
+    @Test func statusLineFromAnotherAccountIsNotUsed() throws {
+        let dir = try self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try self.statusLine(email: Self.b, in: dir)
+        let current = AgyAccount.tag(email: Self.a)
+        guard case let .miss(reason) = SharedCache.evaluateAntigravityStatusLine(
+            currentAccountTag: current, fileURL: url) else { Issue.record("should miss"); return }
+        #expect(reason == "other_account")
+        // 当前账号不知道时，退而和缓存里的账号比。
+        guard case .miss = SharedCache.evaluateAntigravityStatusLine(cachedAccountTag: current, fileURL: url)
+        else { Issue.record("should miss"); return }
+        // 是当前账号：用，并且记下它的账号标识（不是邮箱）。
+        guard case let .hit(usage, _, _) = SharedCache.evaluateAntigravityStatusLine(
+            currentAccountTag: AgyAccount.tag(email: Self.b), fileURL: url) else { Issue.record("should hit"); return }
+        #expect(usage.accountTag == AgyAccount.tag(email: Self.b))
+        // 两边都不知道：按原来的规则用。
+        guard case .hit = SharedCache.evaluateAntigravityStatusLine(fileURL: url) else { Issue.record("should hit"); return }
+    }
+
+    @Test func idleReuseStopsAfterAnAccountSwitch() {
+        let now = Date()
+        var record = SharedCache.DiskRecord(
+            provider: .antigravity, plan: nil,
+            windows: [UsageWindow(id: "antigravity.gemini-5h", title: "Gemini 5-hour", group: "Gemini", kind: .session,
+                                  usedPercent: 1, resetsAt: now.addingTimeInterval(600), windowSeconds: 18000)],
+            fetchedAt: now.addingTimeInterval(-60), storedAt: now.addingTimeInterval(-60), source: "antigravity.cli")
+        let a = AgyAccount.tag(email: Self.a), b = AgyAccount.tag(email: Self.b)
+        guard case let .bypass(unknown) = SharedCache.evaluateIdleAntigravityCache(
+            record, maxAge: 180, activityURLs: [], currentAccountTag: a, now: now) else { Issue.record("bypass"); return }
+        #expect(unknown == "account_unknown")
+        record.accountTag = b
+        guard case let .bypass(switched) = SharedCache.evaluateIdleAntigravityCache(
+            record, maxAge: 180, activityURLs: [], currentAccountTag: a, now: now) else { Issue.record("bypass"); return }
+        #expect(switched == "account_switched")
+        record.accountTag = a
+        guard case .reuse = SharedCache.evaluateIdleAntigravityCache(
+            record, maxAge: 180, activityURLs: [], currentAccountTag: a, now: now) else { Issue.record("reuse"); return }
+        guard case .reuse = SharedCache.evaluateIdleAntigravityCache(
+            record, maxAge: 180, activityURLs: [], currentAccountTag: nil, now: now) else { Issue.record("reuse"); return }
+    }
+
+    @Test func accountTagIsStoredButNeverTheEmail() throws {
+        let base = try self.tempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        var usage = ProviderUsage(provider: .antigravity, plan: nil, accountEmail: nil,
+                                  windows: [], fetchedAt: Date(), source: "antigravity.cli")
+        usage.accountTag = AgyAccount.tag(email: Self.a)
+        SharedCache.writeSuccess(usage, baseDirectory: base)
+        let text = try String(contentsOf: SharedCache.cacheFileURL(for: .antigravity, baseDirectory: base), encoding: .utf8)
+        #expect(text.contains("\"accountTag\" : \"\(AgyAccount.tag(email: Self.a))\""))
+        #expect(!text.contains("@"))
+        #expect(SharedCache.readRecord(for: .antigravity, baseDirectory: base)?.accountTag == AgyAccount.tag(email: Self.a))
+        // 应用解码 ProviderUsage 时看不到它。
+        let encoded = try JSONEncoder().encode(usage)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("accountTag"))
     }
 }

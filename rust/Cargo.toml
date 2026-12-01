@@ -1,0 +1,22 @@
+[package]
+name = "aiusagekit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Read real Claude / Antigravity / Grok subscription usage. Interchangeable with the Swift AIUsageKit on the same Mac: same cache files, locks and notification."
+publish = false
+
+[lib]
+name = "aiusagekit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aiusage"
+path = "src/bin/aiusage.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+# SHA-256 for the agy account tag (a digest of the e-mail, never the e-mail itself).
+sha2 = "0.11"

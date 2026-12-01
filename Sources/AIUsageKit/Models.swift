@@ -1,6 +1,6 @@
 import Foundation
 
-/// 支持的厂商。每家走哪条取数路径写死在 `AIUsage.swift` 的 `route(for:)` 里。
+/// 支持的厂商。每家走哪条取数路径写死在 `AIUsage.swift` 的 `fetchUnbounded` 里。
 public enum AIProvider: String, CaseIterable, Codable, Sendable {
     /// Claude Code 订阅（Pro / Max）。
     case claude
@@ -76,11 +76,11 @@ public struct UsageWindow: Codable, Equatable, Sendable, Identifiable {
     /// 早于 2000-01-01 的重置时间一律当作「没有重置时间」。
     ///
     /// 没有 Claude/GPT 额度的 Antigravity 账号，`3p-5h` / `3p-weekly` 两个桶的重置时间是 Unix 纪元
-    /// `1970-01-01T00:00:00Z`（`reset_in_seconds` 为 0）：状态行文件里是这样，CodexBar 走 HTTPS 也原样透传。
+    /// `1970-01-01T00:00:00Z`（`reset_in_seconds` 为 0）：状态行文件和 `agy -p /usage` 的报告里都是这样。
     /// 它的意思是「这个窗口没有重置时间」，不是「早就重置过了」；当成真实时间的话，`isPastReset` 永远为真，
     /// 应用会把这个窗口显示成「已过重置、数据过期」。
     /// 门控那边已经不看 3p 窗口了（`SharedCache.countsForResetDecisions`），这里是另一道保险：
-    /// 窗口进入 AIUsageKit 的三个入口（CodexBar 映射、状态行解析、解码缓存文件）都过一遍这里，
+    /// 窗口进入 AIUsageKit 的几个入口（各家的读取、状态行解析、解码缓存文件）都过一遍这里，
     /// 哪个窗口带着这种时间进来，库内的判断和读缓存的应用看到的都是 nil。
     /// 公开的 `init` 不改写传入值：调用方自己构造的窗口，传什么就是什么。
     static func plausibleResetDate(_ date: Date?) -> Date? {
@@ -120,8 +120,16 @@ public struct ProviderUsage: Codable, Equatable, Sendable {
     public let accountEmail: String?
     public let windows: [UsageWindow]
     public let fetchedAt: Date
-    /// CodexBar 实际用的取数策略，排查问题用。例：`claude.cli`、`grok.cli`、`antigravity.cli-https`。
+    /// 是哪条路径取到的，排查问题用。例：`claude.get-usage`、`claude.cache`、`grok.cli`、`antigravity.cli`、
+    /// `antigravity.statusline-file`（旧版本写过 `claude.cli`、`antigravity.cli-https`）。
     public let source: String
+    /// 这份读数属于 agy 的哪个账号（`AgyAccount.tag`，邮箱摘要），只有 Antigravity 有。库内部用来判断状态行和缓存
+    /// 是不是当前账号的，不参与编码：应用解码出来的 `ProviderUsage` 里它总是 nil。
+    var accountTag: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case provider, plan, accountEmail, windows, fetchedAt, source
+    }
 
     public init(
         provider: AIProvider, plan: String?, accountEmail: String?,
