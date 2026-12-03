@@ -1,9 +1,9 @@
-//! Antigravity: two gates that start nothing, then `agy -p /usage --output-format json`.
+//! Antigravity: two gates that start nothing, then `agy usage --json`.
 //!
 //! 1. agy's status line wrote `/tmp/agy_statusline_input.json` recently → use it.
 //! 2. agy has been idle (its conversation databases unchanged since our last snapshot), no window
 //!    has reset, and the snapshot is under an hour old → reuse it.
-//! 3. Otherwise run agy's documented print-mode report (~7 s, no model turn).
+//! 3. Otherwise run agy's own usage command (~6 s, no model turn).
 //!
 //! The Swift CodexBarCore path first asks agy's local language server, which since agy 1.2.2
 //! demands a CSRF token nobody outside agy can get, so those attempts always fail before falling
@@ -23,14 +23,16 @@ pub(crate) const SOURCE: &str = "antigravity.cli";
 pub(crate) const STATUSLINE_SOURCE: &str = "antigravity.statusline-file";
 const IDLE_CEILING: f64 = 3600.0;
 const ACTIVITY_GRACE: f64 = 3.0;
-/// What a signed-out agy prints before waiting for a sign-in nobody here can give.
-const SIGN_IN_PROMPT: &str = "authentication required";
+/// What a signed-out agy prints, lowercased. `agy usage` says the second on stderr and exits 1
+/// (measured, agy 1.5.22); the first is what `agy -p` printed before waiting for a sign-in nobody
+/// here can give, kept in case an expired login still says it.
+const SIGN_IN_PROMPTS: &[&str] = &["authentication required", "please sign in"];
 
 // MARK: - which agy account a reading belongs to
 //
 // agy can be signed in to several Google accounts; switching affects only agy processes started
 // afterwards, while running sessions keep the old one (owner, 2026-12-01). The status line file is
-// written by a running session and `agy -p` is a fresh one, so the two can report different
+// written by a running session and `agy usage` is a fresh one, so the two can report different
 // accounts (measured: 65% vs 30% weekly, different resets, at the same moment). Both gates only
 // accept data of the *current* account: the one agy last signed in with, read from the
 // `applyAuthResult: email=…` line agy writes to `~/.gemini/antigravity-cli/log/cli-*.log`.
@@ -88,7 +90,7 @@ fn read_log(path: &Path) -> Option<(String, Instant)> {
     Some((String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned(), modified))
 }
 
-/// The account in one log file (the one `agy -p --log-file` wrote).
+/// The account in one log file (the one `agy --log-file … usage` wrote).
 pub(crate) fn tag_in_log_file(path: &Path) -> Option<String> {
     let (text, modified) = read_log(path)?;
     last_auth(&text, modified).map(|(_, t)| t)
@@ -304,7 +306,7 @@ pub(crate) fn evaluate_idle(record: Option<&DiskRecord>, max_age: f64, activity:
     Idle::Reuse { usage, cache_age, delta, file: latest.map(|(n, _)| n), next_reset_in }
 }
 
-// MARK: - live: agy -p /usage
+// MARK: - live: agy usage
 
 pub(crate) fn fetch(env: &HashMap<String, String>, work_dir: &Path, timeout: Duration) -> Result<ProviderUsage, Error> {
     let binary = child::resolve("agy", env).ok_or_else(|| Error::failed(Provider::Antigravity, "agy not found in PATH"))?;
@@ -317,9 +319,14 @@ pub(crate) fn fetch(env: &HashMap<String, String>, work_dir: &Path, timeout: Dur
     let log_arg = log_file.to_string_lossy().into_owned();
     // agy's own deadline sits inside ours, so a slow report ends as agy's error, not our kill.
     let print_timeout = format!("{}s", timeout.as_secs().saturating_sub(2).max(5));
-    let args = ["--log-file", log_arg.as_str(), "-p", "/usage", "--output-format", "json", "--print-timeout", print_timeout.as_str()];
-    let result = child::run_to_exit(&binary, &args, &env, work_dir, None, timeout, Some(SIGN_IN_PROMPT));
-    let signed_out = std::fs::read_to_string(&log_file).is_ok_and(|t| t.to_lowercase().contains(SIGN_IN_PROMPT));
+    // `--log-file` and `--print-timeout` are agy's own flags and must come before `usage`: after it,
+    // agy exits 2 with "flags provided but not defined" (agy 1.5.22).
+    let args = ["--log-file", log_arg.as_str(), "--print-timeout", print_timeout.as_str(), "usage", "--json"];
+    let result = child::run_to_exit(&binary, &args, &env, work_dir, None, timeout, SIGN_IN_PROMPTS);
+    let signed_out = std::fs::read_to_string(&log_file).is_ok_and(|t| {
+        let t = t.to_lowercase();
+        SIGN_IN_PROMPTS.iter().any(|p| t.contains(p))
+    });
     // Which account this reading is: agy wrote `applyAuthResult` into our `--log-file`. Only the tag is kept.
     let tag = tag_in_log_file(&log_file);
     let _ = std::fs::remove_file(&log_file);
@@ -532,6 +539,46 @@ mod tests {
         assert!(matches!(evaluate_idle(Some(&r), 180.0, &[], Some(&a), now), Idle::Bypass(x) if x == "account_switched"));
         r.account_tag = Some(a.clone());
         assert!(matches!(evaluate_idle(Some(&r), 180.0, &[], Some(&a), now), Idle::Reuse { .. }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stand-in `agy` that answers only the argument order the real one accepts (agy 1.5.22 exits 2
+    /// on `usage --json --log-file …`), and, when `signed-out` exists beside it, does what a
+    /// signed-out `agy usage` does: nothing on stdout, one line on stderr, exit 1. The real one writes
+    /// the line and exits together; this one closes stdout first and says it 0.2 s later, the harder
+    /// order, so a reader that stops at stdout's EOF misses it every time.
+    fn fake_agy(dir: &Path) -> HashMap<String, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let script = r#"#!/bin/sh
+here=$(dirname "$0")
+if [ $# -ne 6 ] || [ "$1" != --log-file ] || [ "$3" != --print-timeout ] || [ "$5" != usage ] || [ "$6" != --json ]; then
+  echo "Error: flags provided but not defined: $*" >&2; exit 2
+fi
+if [ -f "$here/signed-out" ]; then
+  exec 1>&-; sleep 0.2
+  echo 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2; exit 1
+fi
+cat "$here/report.json"
+"#;
+        let agy = dir.join("agy");
+        std::fs::write(&agy, script).unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("report.json"), REPORT).unwrap();
+        HashMap::from([("PATH".to_string(), format!("{}:/usr/bin:/bin", dir.display()))])
+    }
+
+    #[test]
+    fn fetch_runs_agy_usage_and_tells_signed_out_from_stderr() {
+        let dir = std::env::temp_dir().join(format!("aiusagekit-agyusage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = fake_agy(&dir);
+        let u = fetch(&env, &dir, Duration::from_secs(10)).unwrap();
+        assert_eq!(u.window("antigravity.gemini-5h").unwrap().used_percent, Some(8.0));
+        std::fs::write(dir.join("signed-out"), "").unwrap();
+        for _ in 0..5 {
+            let e = fetch(&env, &dir, Duration::from_secs(10)).unwrap_err();
+            assert_eq!(e.message, "agy is signed out");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

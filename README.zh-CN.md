@@ -28,7 +28,7 @@
   | 厂商 | 命令行和问法 | 一般耗时 |
   |---|---|---|
   | `claude` | [Claude Code](https://docs.claude.com/en/docs/claude-code)：往 `claude -p --input-format stream-json` 发一条 `get_usage` 控制请求，关掉 hook、MCP 服务器、工具、技能、自动更新和会话记录扫描。Claude Code 自己的共享读数不到一分钟时，连 claude 都不启动 | 0.2–2 秒 |
-  | `antigravity` | [Antigravity CLI](https://antigravity.google)：`agy -p /usage --output-format json`。agy 的状态行文件够新、或者 agy 自上次快照以来一直闲着时，不运行；这两种情况都只认 agy 的当前账号（agy 可以切换 Google 账号，而切换前启动的会话还用旧账号；账号之间只比较邮箱的 SHA-256 摘要，不用邮箱本身） | 约 7 秒 |
+  | `antigravity` | [Antigravity CLI](https://antigravity.google)：`agy usage --json`。agy 的状态行文件够新、或者 agy 自上次快照以来一直闲着时，不运行；这两种情况都只认 agy 的当前账号（agy 可以切换 Google 账号，而切换前启动的会话还用旧账号；账号之间只比较邮箱的 SHA-256 摘要，不用邮箱本身） | 约 6 秒 |
   | `grok` | [Grok Build](https://github.com/xai-org/grok-build)：在 `grok agent stdio` 上发 `_x.ai/billing` | 约 3 秒 |
 
   这几条都不调用模型、不消耗额度；回答里一旦出现模型轮次，就当失败处理。某家命令行没装或没登录，那一家返回错误，其他家不受影响。

@@ -377,7 +377,7 @@ struct AntigravityHardeningTests {
         let seeded = self.antigravityUsage(used: 33, resetsAt: now.addingTimeInterval(3600), fetchedAt: storedAt)
         SharedCache.writeSuccess(seeded, now: storedAt, baseDirectory: base)
 
-        // 模拟 agy -p 自己退出时在 storedAt + 2s（<= 3s 余量内）刷过一次汇总库
+        // 模拟 agy usage 自己退出时在 storedAt + 2s（<= 3s 余量内）刷过一次汇总库
         let walURL = base.appendingPathComponent("conversation_summaries.db-wal")
         try Data("wal".utf8).write(to: walURL)
         try FileManager.default.setAttributes(
@@ -944,7 +944,7 @@ struct ClaudeProbeTests {
     }
 }
 
-// MARK: - Antigravity（agy -p /usage）与 Grok（grok agent stdio）
+// MARK: - Antigravity（agy usage）与 Grok（grok agent stdio）
 
 struct AntigravityProbeTests {
     /// 结构取自 2026-12-01 agy 1.5.20 的真实输出，数值和说明文字已替换。
@@ -980,6 +980,48 @@ struct AntigravityProbeTests {
         #expect(throws: AIUsageError.self) { try AntigravityProbe.parseReport(Data(signedOut.utf8), now: Date()) }
         let empty = #"{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[]}}}"#
         #expect(throws: AIUsageError.self) { try AntigravityProbe.parseReport(Data(empty.utf8), now: Date()) }
+    }
+
+    /// 假的 agy：只认真正的 agy 接受的参数顺序（agy 1.5.22 遇到 `usage --json --log-file …` 会以退出码 2 结束）；
+    /// 旁边有 `signed-out` 文件时，照没登录的 `agy usage` 那样：标准输出什么都没有，标准错误打一句，以退出码 1 结束。
+    /// 真的 agy 是打完那句立即退出；这里先关掉标准输出、0.2 秒后才打那句，顺序更难，只读到标准输出 EOF 就停的读法每次都会漏掉。
+    static func fakeAgy(in dir: URL) throws -> [String: String] {
+        let script = """
+        #!/bin/sh
+        here=$(dirname "$0")
+        if [ $# -ne 6 ] || [ "$1" != --log-file ] || [ "$3" != --print-timeout ] || [ "$5" != usage ] || [ "$6" != --json ]; then
+          echo "Error: flags provided but not defined: $*" >&2; exit 2
+        fi
+        if [ -f "$here/signed-out" ]; then
+          exec 1>&-; sleep 0.2
+          echo 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2; exit 1
+        fi
+        cat "$here/report.json"
+
+        """
+        let agy = dir.appendingPathComponent("agy")
+        try script.write(to: agy, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: agy.path)
+        try Self.report.write(to: dir.appendingPathComponent("report.json"), atomically: true, encoding: .utf8)
+        return ["PATH": "\(dir.path):/usr/bin:/bin"]
+    }
+
+    @Test func fetchRunsAgyUsageAndTellsSignedOutFromStderr() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aiusage-agyusage-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let env = try Self.fakeAgy(in: dir)
+        let u = try await AntigravityProbe.fetch(environment: env, timeout: 10)
+        #expect(u.window(id: "antigravity.gemini-5h")?.usedPercent == 8)
+        try Data().write(to: dir.appendingPathComponent("signed-out"))
+        for _ in 0..<5 {
+            do {
+                _ = try await AntigravityProbe.fetch(environment: env, timeout: 10)
+                Issue.record("a signed-out agy gave a reading")
+            } catch let error as AIUsageError {
+                #expect(error.message == "agy is signed out")
+            }
+        }
     }
 }
 

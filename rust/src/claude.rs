@@ -110,7 +110,7 @@ pub(crate) fn fetch(
     let args = arguments();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let input = format!("{REQUEST_LINE}\n");
-    let out = child::run_to_exit(&binary, &args, &child_environment(env), work_dir, Some(input.as_bytes()), timeout, None)
+    let out = child::run_to_exit(&binary, &args, &child_environment(env), work_dir, Some(input.as_bytes()), timeout, &[])
         .map_err(|e| match e {
             RunError::Timeout => Error::timeout(Provider::Claude, format!("timed out after {}s", timeout.as_secs())),
             _ => Error::failed(Provider::Claude, "could not start claude"),

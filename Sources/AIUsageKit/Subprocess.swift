@@ -123,14 +123,14 @@ final class Subprocess: @unchecked Sendable {
         case eof
         /// `stopWhen` 说够了。
         case satisfied
-        /// 标准错误里出现了 `abortPhrase`。
+        /// 标准错误里出现了 `abortPhrases` 里的某一句（子进程运行时，或者刚退出时）。
         case aborted
         case timedOut
     }
 
-    /// 阻塞读标准输出（和标准错误），直到 EOF、`stopWhen` 返回 true、标准错误出现 `abortPhrase`，或到截止时间。
+    /// 阻塞读标准输出（和标准错误），直到 EOF、`stopWhen` 返回 true、标准错误出现 `abortPhrases`（小写）里的某一句，或到截止时间。
     func read(
-        until deadline: Date, abortPhrase: String? = nil, stopWhen: ((Data) -> Bool)? = nil
+        until deadline: Date, abortPhrases: [String] = [], stopWhen: ((Data) -> Bool)? = nil
     ) -> (stdout: Data, end: ReadEnd) {
         var out = Data()
         var err = Data()
@@ -161,17 +161,39 @@ final class Subprocess: @unchecked Sendable {
                 let n = Darwin.read(self.stderrFD, &buffer, buffer.count)
                 if n > 0 {
                     err.append(buffer, count: n)
-                    if let abortPhrase,
-                       String(decoding: err, as: UTF8.self).lowercased().contains(abortPhrase)
-                    {
-                        return (out, .aborted)
-                    }
+                    if Self.says(err, anyOf: abortPhrases) { return (out, .aborted) }
                 } else if n == 0 || errno != EINTR {
                     errOpen = false
                 }
             }
         }
+        // `agy usage` 没登录时在标准错误打一句 "please sign in" 就退出：标准输出先到 EOF 时，那句话可能还在管道里没读。
+        // 再给标准错误最多 1 秒读完（孙进程可能一直拿着它，所以不能等到它 EOF 为止）。
+        if errOpen, !abortPhrases.isEmpty {
+            let drainUntil = min(deadline, Date().addingTimeInterval(1))
+            while errOpen {
+                let remaining = drainUntil.timeIntervalSinceNow
+                if remaining <= 0 { break }
+                var fd = pollfd(fd: self.stderrFD, events: Int16(POLLIN), revents: 0)
+                let rc = poll(&fd, 1, Int32(remaining * 1000) + 1)
+                if rc < 0, errno == EINTR { continue }
+                if rc <= 0 { break }
+                let n = Darwin.read(self.stderrFD, &buffer, buffer.count)
+                if n > 0 {
+                    err.append(buffer, count: n)
+                } else if n == 0 || errno != EINTR {
+                    errOpen = false
+                }
+            }
+            if Self.says(err, anyOf: abortPhrases) { return (out, .aborted) }
+        }
         return (out, .eof)
+    }
+
+    private static func says(_ data: Data, anyOf phrases: [String]) -> Bool {
+        guard !phrases.isEmpty else { return false }
+        let text = String(decoding: data, as: UTF8.self).lowercased()
+        return phrases.contains { text.contains($0) }
     }
 
     /// 等子进程自己退出（读完 EOF 之后调用），最多等到截止时间；没退出就整组停掉。

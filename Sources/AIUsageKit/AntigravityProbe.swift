@@ -1,15 +1,17 @@
 import Foundation
 
-/// Antigravity 的真正取数：`agy -p /usage --output-format json`（约 7 秒，不调用模型）。
+/// Antigravity 的真正取数：`agy usage --json`（约 6 秒，不调用模型）。
 ///
 /// 它只在两道零启动门控（状态行文件、闲置复用，见 `SharedCache`）都没拦住时才运行。
 /// CodexBarCore 原来的做法是先问 agy 内置的本地服务，但 agy 1.2.2 起那个服务要一个外部拿不到的 CSRF 口令，
-/// 每次都被拒绝，最后还是退回这条命令；所以这里直接运行它。
+/// 每次都被拒绝，最后还是退回 `agy -p /usage`；所以这里直接运行命令。agy 后来有了官方的 `agy usage`，
+/// 输出的 JSON 和 `-p /usage` 一字不差（2026-12-03，agy 1.5.22 实测），现在用它。
 /// 见 `docs/investigation-provider-probes.md` 第 4 节；Rust 版是 `rust/src/antigravity.rs`，两边保持一致。
 enum AntigravityProbe {
     static let source = "antigravity.cli"
-    /// 没登录的 agy 在等一个这里给不了的登录之前，会打印这句。
-    static let signInPrompt = "authentication required"
+    /// 没登录的 agy 会说的话（小写）。`agy usage` 在标准错误说第二句，然后以退出码 1 结束（agy 1.5.22 实测）；
+    /// 第一句是 `agy -p` 在等一个这里给不了的登录之前打印的，留着以防登录过期时还这么说。
+    static let signInPrompts = ["authentication required", "please sign in"]
 
     struct Bucket {
         let key: String
@@ -43,9 +45,9 @@ enum AntigravityProbe {
         defer { try? FileManager.default.removeItem(atPath: logFile) }
         // agy 自己的截止时间比我们的早一点：慢的时候以 agy 的错误结束，而不是被我们强杀。
         let printTimeout = "\(max(5, Int(timeout) - 2))s"
-        let arguments = [
-            "--log-file", logFile, "-p", "/usage", "--output-format", "json", "--print-timeout", printTimeout,
-        ]
+        // `--log-file` 和 `--print-timeout` 是 agy 本身的参数，必须写在 `usage` 前面；
+        // 写在后面 agy 会报 "flags provided but not defined" 并以退出码 2 结束（agy 1.5.22）。
+        let arguments = ["--log-file", logFile, "--print-timeout", printTimeout, "usage", "--json"]
         let process: Subprocess
         do {
             process = try Subprocess.launch(
@@ -56,7 +58,7 @@ enum AntigravityProbe {
         }
         let deadline = Date().addingTimeInterval(timeout)
         let (out, end) = await Subprocess.runBlocking(process) {
-            let result = process.read(until: deadline, abortPhrase: Self.signInPrompt)
+            let result = process.read(until: deadline, abortPhrases: Self.signInPrompts)
             if result.end == .eof {
                 process.waitForExit(until: Date().addingTimeInterval(5))
             } else {
@@ -67,8 +69,8 @@ enum AntigravityProbe {
         try Task.checkCancellation()
         // 这次读数属于哪个账号：agy 在 `--log-file` 里写了 `applyAuthResult`。只留摘要。
         let accountTag = AgyAccount.tag(inLogFile: logFile)
-        let signedOut = end == .aborted
-            || ((try? String(contentsOfFile: logFile, encoding: .utf8))?.lowercased().contains(Self.signInPrompt) ?? false)
+        let logText = (try? String(contentsOfFile: logFile, encoding: .utf8))?.lowercased() ?? ""
+        let signedOut = end == .aborted || Self.signInPrompts.contains { logText.contains($0) }
         switch end {
         case .aborted:
             throw AIUsageError(provider: .antigravity, message: "agy is signed out")

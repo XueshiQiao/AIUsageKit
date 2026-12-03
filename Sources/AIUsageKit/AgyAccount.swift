@@ -4,7 +4,7 @@ import Foundation
 /// agy 的「当前账号」，以及每份 Antigravity 读数属于哪个账号。
 ///
 /// 为什么要有：agy 能登录多个 Google 账号并切换，但切换只影响之后新启动的 agy，已经在运行的会话还用旧账号
-/// （机主 2026-12-01 说明）。状态行文件由正在运行的会话写，`agy -p` 是新启动的，于是两边会报出不同账号的额度
+/// （机主 2026-12-01 说明）。状态行文件由正在运行的会话写，`agy usage` 是新启动的，于是两边会报出不同账号的额度
 /// （实测：同一时刻一边周额度已用 65%、一边 30%，重置时间也不同）。不分账号的话，缓存里的数字会在两个账号之间来回跳。
 ///
 /// 账号只用**标识**表示：小写邮箱的 SHA-256 前 16 位十六进制。邮箱原文只在内存里停留，不写进缓存、日志或任何文件
@@ -70,7 +70,7 @@ enum AgyAccount {
         return last
     }
 
-    /// 一份日志里最后一次登录的账号标识（`agy -p` 用 `--log-file` 写的那份）。
+    /// 一份日志里最后一次登录的账号标识（`agy --log-file … usage` 写的那份）。
     static func tag(inLogFile path: String) -> String? {
         let url = URL(fileURLWithPath: path)
         guard let data = try? Data(contentsOf: url), data.count <= Self.maxLogBytes else { return nil }

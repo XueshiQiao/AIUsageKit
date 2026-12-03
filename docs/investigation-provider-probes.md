@@ -170,6 +170,24 @@ AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_NONINTERACTIVE_HEADLESS=true AGY_CLI_IN
 
 Antigravity 只保留第 1、2 步的门控，需要时运行 `agy -p /usage`；不做本地服务那几步，不直接调 API。
 
+### 4.7 改用官方的 `agy usage`（2026-12-03，agy 1.5.22 实测）
+
+agy 有了官方的额度命令 `agy usage`，`--json` 是 `--output-format json` 的简写。第 3 步从 `agy -p /usage` 改成：
+
+```
+AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_NONINTERACTIVE_HEADLESS=true AGY_CLI_INTERACTIVE_HEADLESS=false \
+  agy --log-file <文件> --print-timeout 18s usage --json
+```
+
+- 输出的 JSON 和 `-p /usage` 一字不差：status、num_turns（0）、command.name、每个桶的 id、window、remaining_fraction、reset_time 都相同，所有字段的路径也相同。解析代码没有改。
+- `--log-file` 和 `--print-timeout` 是 agy 本身的参数，必须写在 `usage` 前面。写在后面时 agy 报 `flags provided but not defined: -log-file` 并以退出码 2 结束。
+- 写在前面的 `--log-file` 照样会写出 `applyAuthResult` 那一行，所以判断这次读数属于哪个账号的办法不用改。
+- `--print-timeout` 写在前面会被接受，但没有测过慢的情况，不知道它对 `usage` 起不起作用。不起作用也不要紧：库自己有截止时间，到时会停掉 agy。
+- 耗时：`agy usage` 两次分别是 5.5 秒、5.7 秒，`-p /usage` 一次是 6.1 秒，次数太少，不能说哪个更快。
+- 它和 `-p /usage` 一样会写 `conversation_summaries.db`，所以 4.3 节「不会让第 2 步误以为用户在用 agy」的分析照样成立。
+- 没登录时（拿一个空目录当 HOME 来模拟）：1.2 秒就以退出码 1 结束，stdout 是空的，stderr 是 `Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.`；`--log-file` 写的日志里没有能用来判断没登录的话。原来判断没登录用的 `authentication required` 不会出现，所以把 `please sign in` 也算作没登录，两句都保留。
+- 那句话打印完 agy 马上退出，读取的代码必须在子进程退出后接着把 stderr 读完，否则会漏掉这句话，报成「agy gave no usage report」。Rust 版原来就有这个问题：去掉补读的代码后，假 agy 的测试每次都失败。Swift 版原来每一轮同时检查 stdout 和 stderr，真实的 agy 碰不上；为了防「stdout 先关、过一会儿才写 stderr」的程序，也加了补读（最多 1 秒）。两边的测试都用一个先关 stdout、0.2 秒后才写那句话的假 agy，去掉补读的代码就失败。
+
 ## 5. 已决定的事
 
 - Swift 版的 Claude 改为 `get_usage` 控制请求（见 2.2），不再用伪终端（用户 2026-12-01 同意改 Claude；`get_usage` 的具体参数是之后测出来的）。
@@ -217,5 +235,5 @@ Antigravity 只保留第 1、2 步的门控，需要时运行 `agy -p /usage`；
 ## 7. 还没验证的事
 
 - `get_usage` 在 claude 被限流时返回什么、要多久才恢复。
-- Grok、agy 在没有登录时的表现（只看过参考代码，没有实测）。
+- Grok 在没有登录时的表现（只看过参考代码，没有实测）。agy 的见 4.7 节，已实测。
 - `--setting-sources user` 仍会加载用户设置里启用的插件，加载插件本身的开销没有单独测。

@@ -564,7 +564,7 @@ public enum AIUsage {
 
     /// 每家固定走的路径。都是调各家自己的命令行，凭据和 token 刷新都交给它们：
     /// - Claude：`claude` 的 `get_usage` 控制请求（`ClaudeProbe`）；
-    /// - Antigravity：`agy -p /usage`（`AntigravityProbe`），只在两道零启动门控都没拦住时运行；
+    /// - Antigravity：`agy usage --json`（`AntigravityProbe`），只在两道零启动门控都没拦住时运行；
     /// - Grok：`grok agent stdio` 上的 `_x.ai/billing`（`GrokProbe`）。
     private static func fetchUnbounded(_ provider: AIProvider, timeout: TimeInterval) async throws -> ProviderUsage {
         let env = self.environment()

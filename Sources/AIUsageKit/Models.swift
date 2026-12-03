@@ -76,7 +76,7 @@ public struct UsageWindow: Codable, Equatable, Sendable, Identifiable {
     /// 早于 2000-01-01 的重置时间一律当作「没有重置时间」。
     ///
     /// 没有 Claude/GPT 额度的 Antigravity 账号，`3p-5h` / `3p-weekly` 两个桶的重置时间是 Unix 纪元
-    /// `1970-01-01T00:00:00Z`（`reset_in_seconds` 为 0）：状态行文件和 `agy -p /usage` 的报告里都是这样。
+    /// `1970-01-01T00:00:00Z`（`reset_in_seconds` 为 0）：状态行文件和 `agy usage` 的报告里都是这样。
     /// 它的意思是「这个窗口没有重置时间」，不是「早就重置过了」；当成真实时间的话，`isPastReset` 永远为真，
     /// 应用会把这个窗口显示成「已过重置、数据过期」。
     /// 门控那边已经不看 3p 窗口了（`SharedCache.countsForResetDecisions`），这里是另一道保险：

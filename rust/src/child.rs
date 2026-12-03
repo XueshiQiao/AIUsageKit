@@ -69,7 +69,7 @@ pub(crate) fn resolve(name: &str, env: &HashMap<String, String>) -> Option<PathB
 pub(crate) enum RunError {
     Spawn,
     Timeout,
-    /// stderr said the phrase passed as `abort_on`.
+    /// stderr said one of the phrases passed as `abort_on`, while the child ran or as it exited.
     Aborted,
 }
 
@@ -96,7 +96,8 @@ pub(crate) fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Run to exit: write `input` (if any) and close stdin, collect stdout.
+/// Run to exit: write `input` (if any) and close stdin, collect stdout. `abort_on` (lowercase)
+/// is watched for on stderr; an empty list sends stderr to /dev/null.
 pub(crate) fn run_to_exit(
     program: &Path,
     args: &[&str],
@@ -104,11 +105,11 @@ pub(crate) fn run_to_exit(
     cwd: &Path,
     input: Option<&[u8]>,
     timeout: Duration,
-    abort_on: Option<&'static str>,
+    abort_on: &'static [&'static str],
 ) -> Result<Vec<u8>, RunError> {
     let mut c = command(program, args, env, cwd);
     c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped());
-    c.stderr(if abort_on.is_some() { Stdio::piped() } else { Stdio::null() });
+    c.stderr(if abort_on.is_empty() { Stdio::null() } else { Stdio::piped() });
     let mut child = c.spawn().map_err(|_| RunError::Spawn)?;
     if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
         let _ = stdin.write_all(bytes);
@@ -120,15 +121,20 @@ pub(crate) fn run_to_exit(
         buf
     });
     let aborted = Arc::new(AtomicBool::new(false));
-    if let (Some(phrase), Some(err)) = (abort_on, child.stderr.take()) {
+    let (err_done_tx, err_done) = mpsc::channel::<()>();
+    if let (false, Some(err)) = (abort_on.is_empty(), child.stderr.take()) {
         let flag = aborted.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if line.to_lowercase().contains(phrase) {
+                let line = line.to_lowercase();
+                if abort_on.iter().any(|p| line.contains(p)) {
                     flag.store(true, Ordering::SeqCst);
                 }
             }
+            let _ = err_done_tx.send(());
         });
+    } else {
+        drop(err_done_tx);
     }
     let deadline = Instant::now() + timeout;
     loop {
@@ -149,6 +155,15 @@ pub(crate) fn run_to_exit(
             return Err(RunError::Timeout);
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+    // `agy usage` prints "please sign in" and exits at once, so the phrase can still be in the
+    // pipe when the child is already gone: let the stderr reader finish (a moment, no more, since a
+    // grandchild may hold it open) before deciding the run was a clean one.
+    if !abort_on.is_empty() {
+        let _ = err_done.recv_timeout(Duration::from_secs(1));
+        if aborted.load(Ordering::SeqCst) {
+            return Err(RunError::Aborted);
+        }
     }
     // A grandchild holding stdout open must not keep us here: give the reader a moment, no more.
     let (tx, rx) = mpsc::channel();
