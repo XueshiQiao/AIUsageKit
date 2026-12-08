@@ -28,7 +28,7 @@
   | 厂商 | 命令行和问法 | 一般耗时 |
   |---|---|---|
   | `claude` | [Claude Code](https://docs.claude.com/en/docs/claude-code)：往 `claude -p --input-format stream-json` 发一条 `get_usage` 控制请求，关掉 hook、MCP 服务器、工具、技能、自动更新和会话记录扫描。Claude Code 自己的共享读数不到一分钟时，连 claude 都不启动 | 0.2–2 秒 |
-  | `antigravity` | [Antigravity CLI](https://antigravity.google)：`agy usage --json`。agy 的状态行文件够新、或者 agy 自上次快照以来一直闲着时，不运行；这两种情况都只认 agy 的当前账号（agy 可以切换 Google 账号，而切换前启动的会话还用旧账号；账号之间只比较邮箱的 SHA-256 摘要，不用邮箱本身） | 约 6 秒 |
+  | `antigravity` | [Antigravity CLI](https://antigravity.google)：`agy usage --json`，缓存比调用方给的 `maxAge` 旧就运行（2026-12-08 以前，agy 的状态行文件够新、或者 agy 一直闲着时不运行，结果数字会停在旧时间） | 约 6 秒 |
   | `grok` | [Grok Build](https://github.com/xai-org/grok-build)：在 `grok agent stdio` 上发 `_x.ai/billing` | 约 3 秒 |
 
   这几条都不调用模型、不消耗额度；回答里一旦出现模型轮次，就当失败处理。某家命令行没装或没登录，那一家返回错误，其他家不受影响。
@@ -170,11 +170,11 @@ cargo run --bin aiusage -- --json                 # 参数和输出与 Swift 版
 | 字段 | 含义 |
 |---|---|
 | `provider` | `.claude` / `.antigravity` / `.grok` |
-| `plan` | 订阅档位，例如 `Max`、`SuperGrok`、`Google AI Pro`（Antigravity 的只有状态行文件里有） |
+| `plan` | 订阅档位，例如 `Max`、`SuperGrok`、`Google AI Pro`（Antigravity 没有：`agy usage` 不报这一项） |
 | `accountEmail` | 现在总是 `nil`，为了源码兼容保留 |
 | `windows` | `[UsageWindow]`，顺序稳定：5 小时在每周前面；Antigravity 按 agy 自己给的顺序 |
 | `fetchedAt` | 厂商给出这些数字的时间（Claude 是 Claude Code 那次读数的时间） |
-| `source` | 是哪条路径取到的（排查用）：`claude.get-usage`、`claude.cache`、`antigravity.cli`、`antigravity.statusline-file`、`grok.cli` |
+| `source` | 是哪条路径取到的（排查用）：`claude.get-usage`、`claude.cache`、`antigravity.cli`、`grok.cli` |
 
 `UsageWindow`
 

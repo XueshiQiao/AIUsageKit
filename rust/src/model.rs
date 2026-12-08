@@ -150,8 +150,8 @@ pub struct ProviderUsage {
     pub windows: Vec<UsageWindow>,
     /// When the provider produced these numbers (not when this program asked).
     pub fetched_at: Instant,
-    /// Which path produced it: `claude.get-usage`, `claude.cache`, `grok.cli`, `antigravity.cli`,
-    /// `antigravity.statusline-file`.
+    /// Which path produced it: `claude.get-usage`, `claude.cache`, `grok.cli`, `antigravity.cli`
+    /// (`antigravity.statusline-file` in snapshots written before 2026-12-08).
     pub source: String,
     /// Antigravity only: which agy account the reading belongs to, as a digest of the e-mail
     /// (`antigravity::account_tag`), never the e-mail. Stored in the cache as `accountTag`.

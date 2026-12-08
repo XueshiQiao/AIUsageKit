@@ -72,21 +72,11 @@ pub(crate) struct Context {
     base: PathBuf,
     /// Only the real folder broadcasts; a test folder must not reach the apps on this Mac.
     is_default: bool,
-    statusline: Option<PathBuf>,
-    activity: Vec<PathBuf>,
-    /// agy's own logs, where its current account is read from; `None` disables the account check.
-    agy_logs: Option<PathBuf>,
 }
 
 impl Context {
     fn default_for_machine() -> Self {
-        Context {
-            base: platform::default_base_directory(),
-            is_default: true,
-            statusline: Some(antigravity::default_statusline()),
-            activity: antigravity::default_activity_files(),
-            agy_logs: Some(antigravity::default_agy_logs()),
-        }
+        Context { base: platform::default_base_directory(), is_default: true }
     }
 
     fn probe_dir(&self, name: &str) -> PathBuf {
@@ -200,7 +190,7 @@ pub(crate) fn fetch_coordinated(
         return Err(Error::timeout(p, "lock acquisition timed out"));
     };
 
-    // Step 3: double-check after the lock, then the gates.
+    // Step 3: double-check after the lock, then the back-off.
     let after_lock = time::now();
     let record = cache::read_record(&ctx.base, p);
     if let Some(r) = &record {
@@ -241,52 +231,6 @@ pub(crate) fn fetch_coordinated(
         }
     }
 
-    // 3c. Antigravity gate 1: the status line file.
-    let mut statusline_miss = "not_checked".to_string();
-    // agy's current account: both gates accept only its data.
-    let current_account = if p == Provider::Antigravity {
-        ctx.agy_logs.as_deref().and_then(|d| antigravity::current_account(d, after_lock))
-    } else {
-        None
-    };
-    if p == Provider::Antigravity {
-        match &ctx.statusline {
-            Some(file) => {
-                let t0 = time::now();
-                let cached_tag = record.as_ref().and_then(|r| r.account_tag.as_deref());
-                match antigravity::evaluate_statusline(
-                    max_age,
-                    record.as_ref().and_then(|r| r.stored_at),
-                    cached_tag,
-                    current_account.as_deref(),
-                    file,
-                    after_lock,
-                ) {
-                    antigravity::StatusLine::Hit { usage, trigger, file_age } => {
-                        cache::write_success(&ctx.base, &usage, after_lock);
-                        ctx.log(
-                            p,
-                            "STATUSLINE_HIT",
-                            &[
-                                ("trigger", trigger.into()),
-                                ("fileAge", format!("{file_age:.1}s")),
-                                ("plan", usage.plan.as_ref().map_or("none".into(), |x| format!("\"{x}\""))),
-                                ("elapsedMs", (((time::now() - t0) * 1000.0) as i64).to_string()),
-                                ("windows", summary(&usage)),
-                            ],
-                        );
-                        ctx.log(p, "CACHE_WRITE", &[("file", format!("{}.json", p.raw()))]);
-                        lock.unlock();
-                        cache::post_update(&ctx.base, p, ctx.is_default);
-                        return Ok(usage);
-                    }
-                    antigravity::StatusLine::Miss(reason) => statusline_miss = reason,
-                }
-            }
-            None => statusline_miss = "disabled".into(),
-        }
-    }
-
     // 3d. A peer just failed: do not hammer the CLI again before `retryAfter` (unless forced).
     if max_age > 0.0 {
         if let Some((retry, kind)) = record.as_ref().and_then(|r| Some((r.retry_after?, r.last_error_kind.clone()))) {
@@ -303,41 +247,16 @@ pub(crate) fn fetch_coordinated(
         }
     }
 
-    // 3e. Antigravity gate 2: idle reuse (does not touch storedAt, so the one-hour ceiling advances).
     if p == Provider::Antigravity {
-        let t0 = time::now();
-        match antigravity::evaluate_idle(record.as_ref(), max_age, &ctx.activity, current_account.as_deref(), after_lock) {
-            antigravity::Idle::Reuse { usage, cache_age, delta, file, next_reset_in } => {
-                ctx.log(
-                    p,
-                    "IDLE_REUSE",
-                    &[
-                        ("action", "skip_agy".into()),
-                        ("cacheAge", format!("{cache_age:.1}s")),
-                        ("summaryDbMtimeDelta", delta.map_or("no_files".into(), |d| format!("{d:+.1}s"))),
-                        ("summaryFile", file.unwrap_or_else(|| "none".into())),
-                        ("nextResetIn", next_reset_in.map_or("none".into(), |r| format!("{r:.0}s"))),
-                        ("elapsedMs", (((time::now() - t0) * 1000.0) as i64).to_string()),
-                        ("windows", summary(&usage)),
-                    ],
-                );
-                lock.unlock();
-                return Ok(usage);
-            }
-            antigravity::Idle::Bypass(reason) => {
-                let stripped = child::stripped_ssh_variable_names();
-                ctx.log(
-                    p,
-                    "LIVE_SPAWN_REASON",
-                    &[
-                        ("reason", reason),
-                        ("statusline", statusline_miss),
-                        ("sshVarsStripped", if stripped.is_empty() { "none".into() } else { stripped.join(",") }),
-                        ("timeoutCap", format!("{}s", effective_live_timeout(p, timeout) as i64)),
-                    ],
-                );
-            }
-        }
+        let stripped = child::stripped_ssh_variable_names();
+        ctx.log(
+            p,
+            "LIVE_SPAWN",
+            &[
+                ("sshVarsStripped", if stripped.is_empty() { "none".into() } else { stripped.join(",") }),
+                ("timeoutCap", format!("{}s", effective_live_timeout(p, timeout) as i64)),
+            ],
+        );
     }
 
     // Step 4: the one CLI run.
@@ -380,7 +299,7 @@ mod tests {
     fn ctx(tag: &str) -> Context {
         let base = std::env::temp_dir().join(format!("aiusagekit-coord-{tag}-{}-{}", std::process::id(), (time::now() * 1e6) as u64));
         std::fs::create_dir_all(&base).unwrap();
-        Context { base, is_default: false, statusline: None, activity: vec![], agy_logs: None }
+        Context { base, is_default: false }
     }
 
     fn grok_usage() -> ProviderUsage {
@@ -400,6 +319,45 @@ mod tests {
             source: "grok.cli".into(),
             account_tag: None,
         }
+    }
+
+    fn agy_usage(fetched_at: f64) -> ProviderUsage {
+        ProviderUsage {
+            provider: Provider::Antigravity,
+            plan: None,
+            windows: vec![UsageWindow {
+                id: "antigravity.gemini-weekly".into(),
+                title: "Gemini weekly".into(),
+                group: Some("Gemini".into()),
+                kind: WindowKind::Weekly,
+                used_percent: Some(26.0),
+                resets_at: Some(time::now() + 86400.0),
+                window_seconds: Some(604_800.0),
+            }],
+            fetched_at,
+            source: antigravity::SOURCE.into(),
+            account_tag: None,
+        }
+    }
+
+    /// The owner saw "52m ago" on the phone: agy had not been used on this Mac, so an idle gate
+    /// kept serving a snapshot from 16:11 every five minutes without restamping it (2026-12-08).
+    /// A snapshot past `max_age` must cost an `agy usage` run, and a young one must not.
+    #[test]
+    fn antigravity_past_max_age_runs_agy() {
+        let c = ctx("agy-stale");
+        let runs = AtomicUsize::new(0);
+        let live = |_: &Context| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(agy_usage(time::now()))
+        };
+        let old = time::now() - 3116.0;
+        cache::write_success(&c.base, &agy_usage(old), old);
+        let u = fetch_coordinated(&c, Provider::Antigravity, 240.0, 10.0, &live).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(u.fetched_at > old + 3000.0);
+        fetch_coordinated(&c, Provider::Antigravity, 240.0, 10.0, &live).unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "a snapshot written just now is reused");
     }
 
     #[test]
@@ -475,7 +433,7 @@ mod live {
 
     fn probe(p: Provider) {
         let base = platform::default_base_directory();
-        let ctx = Context { base, is_default: false, statusline: None, activity: vec![], agy_logs: None };
+        let ctx = Context { base, is_default: false };
         let t0 = time::now();
         let r = live_once(&ctx, p, Duration::from_secs(60));
         println!("{} in {:.2}s: {:#?}", p.raw(), time::now() - t0, r.as_ref().map(|u| (&u.plan, &u.source, &u.windows)));

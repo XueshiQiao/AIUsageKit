@@ -225,48 +225,6 @@ struct AntigravityHardeningTests {
         )
     }
 
-    func writeStatusLineJSON(
-        to url: URL,
-        mtime: Date,
-        planTier: String? = "Google AI Ultra",
-        gemini5hRemaining: Double = 0.75,
-        gemini5hReset: Date,
-        otherReset: Date
-    ) throws {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        var root: [String: Any] = [
-            "quota": [
-                "gemini-5h": [
-                    "remaining_fraction": gemini5hRemaining,
-                    "reset_time": iso.string(from: gemini5hReset),
-                ],
-                "gemini-weekly": [
-                    "remaining_fraction": 0.88,
-                    "reset_time": iso.string(from: otherReset),
-                ],
-                "3p-5h": [
-                    "remaining_fraction": 1.0,
-                    "reset_time": iso.string(from: otherReset),
-                ],
-                "3p-weekly": [
-                    "remaining_fraction": 0.90,
-                    "reset_time": iso.string(from: otherReset),
-                ],
-                "gemini-argon-wtu-weekly": [
-                    "remaining_fraction": 0.95,
-                    "reset_time": iso.string(from: otherReset),
-                ],
-            ],
-        ]
-        if let planTier {
-            root["plan_tier"] = planTier
-        }
-        let data = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
-        try data.write(to: url)
-        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: url.path)
-    }
-
     @Test func environmentSanitizesSSHEnvAndDisablesAutoUpdate() {
         let dirty: [String: String] = [
             "PATH": "/usr/bin:/bin",
@@ -285,185 +243,31 @@ struct AntigravityHardeningTests {
         #expect(clean["PATH"]?.contains("/opt/homebrew/bin") == true)
     }
 
-    @Test func statusLineParsesPlanTierRelaxesMaxAgeAndSyncsCacheWhenNewerThanStoredAt() async throws {
+    /// 机主在手机上看到「52m ago」：这台 Mac 上没用 agy，闲置门控每 5 分钟都拿 16:11 的快照顶替，
+    /// 而且不更新时间（2026-12-08）。快照超过 maxAge 就必须真跑一次 `agy usage`；刚写的快照照常复用。
+    @Test func antigravityPastMaxAgeRunsAgy() async throws {
         let base = self.makeTempDir()
         defer { try? FileManager.default.removeItem(at: base) }
-
         let now = Date()
-        let statusLineURL = base.appendingPathComponent("statusline.json")
-
-        // 1. mtime 在 250s 前（超过旧版 120s，但在 max(180, 300)=300s 内），应命中并解析出 plan_tier
-        try self.writeStatusLineJSON(
-            to: statusLineURL,
-            mtime: now.addingTimeInterval(-250),
-            planTier: "Google AI Ultra",
-            gemini5hRemaining: 0.72,
-            gemini5hReset: now.addingTimeInterval(3600),
-            otherReset: now.addingTimeInterval(86400)
-        )
-        let parsedWithin300 = SharedCache.readFreshAntigravityStatusLine(
-            maxAge: 180,
-            cachedStoredAt: nil,
-            fileURL: statusLineURL,
-            now: now
-        )
-        #expect(parsedWithin300?.plan == "Google AI Ultra")
-        #expect(parsedWithin300?.windows.count == 5)
-        #expect(parsedWithin300?.window(id: "antigravity.gemini-5h")?.usedPercent == 28)
-
-        // 2. 若其中任一桶（如 gemini-5h）已过 resetsAt，即使其余 4 桶未过期也必须整份拒绝（不得漏桶放行）
-        try self.writeStatusLineJSON(
-            to: statusLineURL,
-            mtime: now.addingTimeInterval(-10),
-            planTier: "Google AI Ultra",
-            gemini5hRemaining: 0.5,
-            gemini5hReset: now.addingTimeInterval(-5),
-            otherReset: now.addingTimeInterval(86400)
-        )
-        #expect(SharedCache.readFreshAntigravityStatusLine(
-            maxAge: 240,
-            cachedStoredAt: nil,
-            fileURL: statusLineURL,
-            now: now
-        ) == nil)
-
-        // 3. mtime 在 420s 前（超出 300s），但比本地缓存 storedAt (600s 前) 更新 -> fetchCoordinated 直接采纳并落盘，0 次 CLI
-        let oldCached = self.antigravityUsage(used: 10, resetsAt: now.addingTimeInterval(3600), fetchedAt: now.addingTimeInterval(-600))
-        SharedCache.writeSuccess(oldCached, now: now.addingTimeInterval(-600), baseDirectory: base)
-
-        try self.writeStatusLineJSON(
-            to: statusLineURL,
-            mtime: now.addingTimeInterval(-420),
-            planTier: "Google AI Ultra",
-            gemini5hRemaining: 0.60,
-            gemini5hReset: now.addingTimeInterval(3600),
-            otherReset: now.addingTimeInterval(86400)
-        )
-
+        let oldAt = now.addingTimeInterval(-3116)
+        SharedCache.writeSuccess(
+            self.antigravityUsage(used: 26, resetsAt: now.addingTimeInterval(86400), fetchedAt: oldAt),
+            now: oldAt, baseDirectory: base)
         let cliCalls = Counter()
-        let adopted = try await AIUsage.fetchCoordinated(
-            .antigravity,
-            maxAge: 240,
-            timeout: 20,
-            baseDirectory: base,
-            statusLineURL: statusLineURL,
-            antigravityActivityURLs: [],
-            liveFetcher: {
+        let fetch = {
+            try await AIUsage.fetchCoordinated(.antigravity, maxAge: 240, timeout: 20, baseDirectory: base) {
                 await cliCalls.increment()
-                return self.antigravityUsage(used: 99)
+                return self.antigravityUsage(used: 27, resetsAt: now.addingTimeInterval(86400), fetchedAt: Date())
             }
-        )
-        #expect(await cliCalls.value() == 0)
-        #expect(adopted.plan == "Google AI Ultra")
-        #expect(adopted.window(id: "antigravity.gemini-5h")?.usedPercent == 40)
-
-        // 验证已同步写入 SharedCache 与详细决策日志
-        let diskRecord = SharedCache.readRecord(for: .antigravity, baseDirectory: base)
-        #expect(diskRecord?.plan == "Google AI Ultra")
-        #expect(diskRecord?.source == "antigravity.statusline-file")
-        #expect((diskRecord?.storedAt ?? .distantPast) >= now.addingTimeInterval(-2))
-
-        let slLog = try String(contentsOf: base.appendingPathComponent("logs/usage.log"), encoding: .utf8)
-        #expect(slLog.contains("STATUSLINE_HIT trigger=newer_than_cache"))
-        #expect(slLog.contains("plan=\"Google AI Ultra\""))
-    }
-
-    @Test func idleGateReusesCacheWithoutTouchingStoredAtAndPenetratesOnActivityOrCeilingOrForce() async throws {
-        let base = self.makeTempDir()
-        defer { try? FileManager.default.removeItem(at: base) }
-
-        let now = Date()
-        let storedAt = now.addingTimeInterval(-600) // 10 分钟前采样（超过 maxAge=240s，但未满 3600s）
-        let seeded = self.antigravityUsage(used: 33, resetsAt: now.addingTimeInterval(3600), fetchedAt: storedAt)
-        SharedCache.writeSuccess(seeded, now: storedAt, baseDirectory: base)
-
-        // 模拟 agy usage 自己退出时在 storedAt + 2s（<= 3s 余量内）刷过一次汇总库
-        let walURL = base.appendingPathComponent("conversation_summaries.db-wal")
-        try Data("wal".utf8).write(to: walURL)
-        try FileManager.default.setAttributes(
-            [.modificationDate: storedAt.addingTimeInterval(2.0)],
-            ofItemAtPath: walURL.path
-        )
-
-        let cliCalls = Counter()
-        // A. 闲置轮询（maxAge: 240）-> 0ms 复用缓存，且不覆盖刷新 storedAt
-        let reused = try await AIUsage.fetchCoordinated(
-            .antigravity,
-            maxAge: 240,
-            timeout: 20,
-            baseDirectory: base,
-            statusLineURL: base.appendingPathComponent("missing-statusline.json"),
-            antigravityActivityURLs: [walURL],
-            liveFetcher: {
-                await cliCalls.increment()
-                return self.antigravityUsage(used: 55)
-            }
-        )
-        #expect(await cliCalls.value() == 0)
-        #expect(reused.windows.first?.usedPercent == 33)
-        let afterIdleRecord = SharedCache.readRecord(for: .antigravity, baseDirectory: base)
-        #expect(abs((afterIdleRecord?.storedAt ?? .distantPast).timeIntervalSince(storedAt)) < 1.0)
-
-        // B. 手动强制刷新（maxAge: 0）-> 穿透闲置门控
-        let forced = try await AIUsage.fetchCoordinated(
-            .antigravity,
-            maxAge: 0,
-            timeout: 20,
-            baseDirectory: base,
-            statusLineURL: base.appendingPathComponent("missing-statusline.json"),
-            antigravityActivityURLs: [walURL],
-            liveFetcher: {
-                await cliCalls.increment()
-                return self.antigravityUsage(used: 44)
-            }
-        )
+        }
+        let fresh = try await fetch()
         #expect(await cliCalls.value() == 1)
-        #expect(forced.windows.first?.usedPercent == 44)
-
-        // C. 重新种入 10 分钟前缓存，但汇总库在 storedAt + 10s 有新会话写入 -> 触发真实查询
-        SharedCache.writeSuccess(seeded, now: storedAt, baseDirectory: base)
-        try FileManager.default.setAttributes(
-            [.modificationDate: storedAt.addingTimeInterval(10.0)],
-            ofItemAtPath: walURL.path
-        )
-        let afterActivity = try await AIUsage.fetchCoordinated(
-            .antigravity,
-            maxAge: 240,
-            timeout: 20,
-            baseDirectory: base,
-            statusLineURL: base.appendingPathComponent("missing-statusline.json"),
-            antigravityActivityURLs: [walURL],
-            liveFetcher: {
-                await cliCalls.increment()
-                return self.antigravityUsage(used: 66)
-            }
-        )
-        #expect(await cliCalls.value() == 2)
-        #expect(afterActivity.windows.first?.usedPercent == 66)
-
-        // D. 超过 60 分钟（3605s）兜底上限 -> 即使无汇总文件活动也穿透刷新
-        let expiredCeilingAt = now.addingTimeInterval(-3605)
-        SharedCache.writeSuccess(seeded, now: expiredCeilingAt, baseDirectory: base)
-        _ = try await AIUsage.fetchCoordinated(
-            .antigravity,
-            maxAge: 240,
-            timeout: 20,
-            baseDirectory: base,
-            statusLineURL: base.appendingPathComponent("missing-statusline.json"),
-            antigravityActivityURLs: [],
-            liveFetcher: {
-                await cliCalls.increment()
-                return self.antigravityUsage(used: 77)
-            }
-        )
-        #expect(await cliCalls.value() == 3)
-
-        let idleLog = try String(contentsOf: base.appendingPathComponent("logs/usage.log"), encoding: .utf8)
-        #expect(idleLog.contains("IDLE_REUSE action=skip_agy"))
-        #expect(idleLog.contains("summaryFile=conversation_summaries.db-wal"))
-        #expect(idleLog.contains("LIVE_SPAWN_REASON reason=force_refresh(maxAge=0)"))
-        #expect(idleLog.contains("LIVE_SPAWN_REASON reason=activity_detected(file=conversation_summaries.db-wal"))
-        #expect(idleLog.contains("LIVE_SPAWN_REASON reason=idle_ceiling_60m"))
+        #expect(fresh.windows.first?.usedPercent == 27)
+        _ = try await fetch()
+        #expect(await cliCalls.value() == 1)
+        let log = try String(contentsOf: base.appendingPathComponent("logs/usage.log"), encoding: .utf8)
+        #expect(log.contains("LIVE_SPAWN sshVarsStripped="))
+        #expect(!log.contains("IDLE_REUSE"))
     }
 
     @Test func offlineFallbackAndEmptyWindowsAreRejectedPreservingPreviousCacheWith120sBackoff() async throws {
@@ -471,7 +275,7 @@ struct AntigravityHardeningTests {
         defer { try? FileManager.default.removeItem(at: base) }
 
         let now = Date()
-        let oldAt = now.addingTimeInterval(-4000) // 超过 60m 上限以触发 liveFetcher
+        let oldAt = now.addingTimeInterval(-4000) // 超过 maxAge，触发 liveFetcher
         let validCached = self.antigravityUsage(used: 48, resetsAt: now.addingTimeInterval(3600), fetchedAt: oldAt)
         SharedCache.writeSuccess(validCached, now: oldAt, baseDirectory: base)
 
@@ -482,8 +286,6 @@ struct AntigravityHardeningTests {
                 maxAge: 240,
                 timeout: 20,
                 baseDirectory: base,
-                statusLineURL: base.appendingPathComponent("missing-statusline.json"),
-                antigravityActivityURLs: [],
                 liveFetcher: {
                     ProviderUsage(
                         provider: .antigravity,
@@ -583,19 +385,6 @@ struct EpochResetTimeTests {
         return f.string(from: date)
     }
 
-    /// 按 Antigravity 实际写出的样子造一份状态行：Gemini 两个桶是真实时间，3p 两个桶是 1970。
-    func writeStatusLine(to url: URL, mtime: Date, gemini5hReset: String, geminiWeeklyReset: String) throws {
-        let json = """
-        {"plan_tier":"Google AI Pro","quota":{
-         "gemini-5h":{"remaining_fraction":0.78,"reset_time":"\(gemini5hReset)","reset_in_seconds":16547},
-         "gemini-weekly":{"remaining_fraction":0.94,"reset_time":"\(geminiWeeklyReset)","reset_in_seconds":603347},
-         "3p-5h":{"remaining_fraction":1,"reset_time":"\(Self.epoch)","reset_in_seconds":0},
-         "3p-weekly":{"remaining_fraction":1,"reset_time":"\(Self.epoch)","reset_in_seconds":0}}}
-        """
-        try Data(json.utf8).write(to: url)
-        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: url.path)
-    }
-
     /// 旧版本写下的缓存文件原样：3p 两个窗口的 `resetsAt` 是 1970。
     func writeOldDiskRecord(base: URL, storedAt: Date, geminiReset: Date) throws {
         let json = """
@@ -650,40 +439,7 @@ struct EpochResetTimeTests {
         #expect(windows[2].resetsAt == nil)
     }
 
-    @Test func statusLineGateAcceptsEpochButStillRejectsRealPastReset() throws {
-        let base = self.makeTempDir()
-        defer { try? FileManager.default.removeItem(at: base) }
-        let now = Date()
-        let url = base.appendingPathComponent("statusline.json")
-
-        try self.writeStatusLine(
-            to: url, mtime: now.addingTimeInterval(-10),
-            gemini5hReset: self.iso(now.addingTimeInterval(3600)),
-            geminiWeeklyReset: self.iso(now.addingTimeInterval(86400)))
-        switch SharedCache.evaluateAntigravityStatusLine(maxAge: 240, fileURL: url, now: now) {
-        case let .hit(usage, _, _):
-            #expect(usage.windows.count == 4)
-            #expect(usage.window(id: "antigravity.3p-5h")?.resetsAt == nil)
-            #expect(usage.window(id: "antigravity.3p-weekly")?.resetsAt == nil)
-            #expect(usage.window(id: "antigravity.3p-5h")?.usedPercent == 0)
-            #expect(usage.window(id: "antigravity.gemini-5h")?.resetsAt != nil)
-        case let .miss(reason):
-            Issue.record("epoch 重置时间不该让状态行落空：\(reason)")
-        }
-
-        // 真实的、已经过去的重置时间照样整份拒绝。
-        try self.writeStatusLine(
-            to: url, mtime: now.addingTimeInterval(-10),
-            gemini5hReset: self.iso(now.addingTimeInterval(-5)),
-            geminiWeeklyReset: self.iso(now.addingTimeInterval(86400)))
-        guard case let .miss(reason) = SharedCache.evaluateAntigravityStatusLine(maxAge: 240, fileURL: url, now: now) else {
-            Issue.record("已过的真实重置时间必须拒绝")
-            return
-        }
-        #expect(reason == "reset_passed(antigravity.gemini-5h)")
-    }
-
-    @Test func oldDiskRecordWithEpochIsReadBackAsNilAndPassesBothGates() async throws {
+    @Test func oldDiskRecordWithEpochIsReadBackAsNil() async throws {
         let base = self.makeTempDir()
         defer { try? FileManager.default.removeItem(at: base) }
         let now = Date()
@@ -696,14 +452,6 @@ struct EpochResetTimeTests {
         #expect(record?.windows.first { $0.id == "antigravity.3p-weekly" }?.resetsAt == nil)
         #expect(record?.windows.first { $0.id == "antigravity.gemini-5h" }?.resetsAt != nil)
 
-        // 闲置门控：不再因 3p 窗口报 reset_passed，而是复用缓存；下次重置按 Gemini 的真实时间算。
-        switch SharedCache.evaluateIdleAntigravityCache(record, maxAge: 240, activityURLs: [], now: now) {
-        case let .reuse(_, _, _, _, nextResetIn):
-            #expect(abs((nextResetIn ?? 0) - 3600) < 2)
-        case let .bypass(reason):
-            Issue.record("epoch 重置时间不该穿透闲置门控：\(reason)")
-        }
-
         // 普通新鲜度判定（规则 3）也不把 1970 当成刚重置。
         // 落盘的时间去掉了小数秒，age 不是正好 600，只比较结论。
         guard case let .fresh(_, suppressed) = SharedCache.evaluate(record, maxAge: 3600, now: now) else {
@@ -712,15 +460,13 @@ struct EpochResetTimeTests {
         }
         #expect(suppressed == nil)
 
-        // 端到端：状态行不存在、缓存是旧版本写的，轮询一次不启动 agy。
+        // 端到端：缓存是旧版本写的、还在 maxAge 之内，轮询一次不启动 agy。
         let cliCalls = Counter()
         let usage = try await AIUsage.fetchCoordinated(
             .antigravity,
-            maxAge: 240,
+            maxAge: 3600,
             timeout: 20,
             baseDirectory: base,
-            statusLineURL: base.appendingPathComponent("missing-statusline.json"),
-            antigravityActivityURLs: [],
             liveFetcher: {
                 await cliCalls.increment()
                 return ProviderUsage(
@@ -730,35 +476,14 @@ struct EpochResetTimeTests {
         #expect(await cliCalls.value() == 0)
         #expect(usage.window(id: "antigravity.3p-5h")?.resetsAt == nil)
         let log = try String(contentsOf: base.appendingPathComponent("logs/usage.log"), encoding: .utf8)
-        #expect(log.contains("IDLE_REUSE"))
-        #expect(!log.contains("reset_passed"))
+        #expect(log.contains("CACHE_HIT"))
+        #expect(!log.contains("window_reset"))
     }
 
     @Test func thirdPartyWindowWithRealLookingPastResetIsIgnoredByEveryDecision() throws {
         let base = self.makeTempDir()
         defer { try? FileManager.default.removeItem(at: base) }
         let now = Date()
-        let pastReset = self.iso(now.addingTimeInterval(-60))
-
-        // 状态行：3p 两个桶 60 秒前「重置」，Gemini 都在未来 -> 仍然命中，3p 照样出现在结果里。
-        let url = base.appendingPathComponent("statusline.json")
-        let json = """
-        {"plan_tier":"Google AI Pro","quota":{
-         "gemini-5h":{"remaining_fraction":0.78,"reset_time":"\(self.iso(now.addingTimeInterval(3600)))"},
-         "gemini-weekly":{"remaining_fraction":0.94,"reset_time":"\(self.iso(now.addingTimeInterval(86400)))"},
-         "3p-5h":{"remaining_fraction":0.5,"reset_time":"\(pastReset)"},
-         "3p-weekly":{"remaining_fraction":0.9,"reset_time":"\(pastReset)"}}}
-        """
-        try Data(json.utf8).write(to: url)
-        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-10)], ofItemAtPath: url.path)
-        switch SharedCache.evaluateAntigravityStatusLine(maxAge: 240, fileURL: url, now: now) {
-        case let .hit(usage, _, _):
-            #expect(usage.windows.count == 4)
-            #expect(usage.window(id: "antigravity.3p-5h")?.usedPercent == 50)
-            #expect(usage.window(id: "antigravity.3p-5h")?.resetsAt != nil)
-        case let .miss(reason):
-            Issue.record("3p 桶的重置时间不该让状态行落空：\(reason)")
-        }
 
         // 缓存记录：3p 两个窗口的重置时间在 storedAt 之后、now 之前（规则 3 本来会判「刚重置」）。
         let storedAt = now.addingTimeInterval(-600)
@@ -779,13 +504,6 @@ struct EpochResetTimeTests {
         let record = SharedCache.readRecord(for: .antigravity, baseDirectory: base)
         #expect(record?.windows.count == 4) // 3p 照样写进缓存文件
 
-        switch SharedCache.evaluateIdleAntigravityCache(record, maxAge: 240, activityURLs: [], now: now) {
-        case let .reuse(_, _, _, _, nextResetIn):
-            #expect(abs((nextResetIn ?? 0) - 3600) < 2)
-        case let .bypass(reason):
-            Issue.record("3p 窗口不该穿透闲置门控：\(reason)")
-        }
-
         guard case let .fresh(_, suppressed) = SharedCache.evaluate(record, maxAge: 3600, now: now) else {
             Issue.record("3p 窗口不该让缓存判为刚重置")
             return
@@ -803,13 +521,6 @@ struct EpochResetTimeTests {
         let record = SharedCache.readRecord(for: .antigravity, baseDirectory: base)
 
         #expect(record?.windows.first { $0.id == "antigravity.gemini-5h" }?.isPastReset(at: now) == true)
-        guard case let .bypass(reason) = SharedCache.evaluateIdleAntigravityCache(
-            record, maxAge: 240, activityURLs: [], now: now)
-        else {
-            Issue.record("已过的真实重置时间必须穿透闲置门控")
-            return
-        }
-        #expect(reason == "reset_passed(window=antigravity.gemini-5h)")
         #expect(SharedCache.evaluate(record, maxAge: 3600, now: now) == .stale(reason: "window_reset(antigravity.gemini-5h)"))
     }
 }
@@ -1046,7 +757,7 @@ struct GrokProbeTests {
     }
 }
 
-// MARK: - agy 账号（AgyAccount）：状态行和缓存只认当前账号
+// MARK: - agy 账号（AgyAccount）：每份读数记下属于哪个账号
 
 struct AgyAccountTests {
     static let a = "user@example.com"
@@ -1076,71 +787,6 @@ struct AgyAccountTests {
         #expect(auth.tag == AgyAccount.tag(email: Self.a))
         #expect(Calendar(identifier: .gregorian).component(.hour, from: auth.at) == 11)
         #expect(AgyAccount.lastAuth(in: "nothing here", fileModified: modified) == nil)
-    }
-
-    @Test func currentIsTheMostRecentLoginAcrossRecentLogs() throws {
-        let dir = try self.tempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        // 一个长时间运行的会话（日志最近还在写，但登录行很早），和一个后来启动、登录了另一个账号的。
-        try Data("I1201 08:00:00.000000 1 x.go:1] applyAuthResult: email=\(Self.b), authMethod=consumer\n".utf8)
-            .write(to: dir.appendingPathComponent("cli-20261127_093414.log"))
-        try Data("I1201 12:21:30.678628 1 x.go:1] applyAuthResult: email=\(Self.a), authMethod=consumer\n".utf8)
-            .write(to: dir.appendingPathComponent("cli-20261201_122130.log"))
-        try Data("unrelated".utf8).write(to: dir.appendingPathComponent("other.txt"))
-        #expect(AgyAccount.current(logDirectory: dir) == AgyAccount.tag(email: Self.a))
-        #expect(AgyAccount.current(logDirectory: dir.appendingPathComponent("missing")) == nil)
-    }
-
-    func statusLine(email: String, in dir: URL) throws -> URL {
-        let reset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
-        let url = dir.appendingPathComponent("sl.json")
-        try Data("""
-        {"email":"\(email)","plan_tier":"Google AI Pro","quota":{
-          "gemini-5h":{"remaining_fraction":0.9,"reset_time":"\(reset)"},
-          "gemini-weekly":{"remaining_fraction":0.5,"reset_time":"\(reset)"}}}
-        """.utf8).write(to: url)
-        return url
-    }
-
-    @Test func statusLineFromAnotherAccountIsNotUsed() throws {
-        let dir = try self.tempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = try self.statusLine(email: Self.b, in: dir)
-        let current = AgyAccount.tag(email: Self.a)
-        guard case let .miss(reason) = SharedCache.evaluateAntigravityStatusLine(
-            currentAccountTag: current, fileURL: url) else { Issue.record("should miss"); return }
-        #expect(reason == "other_account")
-        // 当前账号不知道时，退而和缓存里的账号比。
-        guard case .miss = SharedCache.evaluateAntigravityStatusLine(cachedAccountTag: current, fileURL: url)
-        else { Issue.record("should miss"); return }
-        // 是当前账号：用，并且记下它的账号标识（不是邮箱）。
-        guard case let .hit(usage, _, _) = SharedCache.evaluateAntigravityStatusLine(
-            currentAccountTag: AgyAccount.tag(email: Self.b), fileURL: url) else { Issue.record("should hit"); return }
-        #expect(usage.accountTag == AgyAccount.tag(email: Self.b))
-        // 两边都不知道：按原来的规则用。
-        guard case .hit = SharedCache.evaluateAntigravityStatusLine(fileURL: url) else { Issue.record("should hit"); return }
-    }
-
-    @Test func idleReuseStopsAfterAnAccountSwitch() {
-        let now = Date()
-        var record = SharedCache.DiskRecord(
-            provider: .antigravity, plan: nil,
-            windows: [UsageWindow(id: "antigravity.gemini-5h", title: "Gemini 5-hour", group: "Gemini", kind: .session,
-                                  usedPercent: 1, resetsAt: now.addingTimeInterval(600), windowSeconds: 18000)],
-            fetchedAt: now.addingTimeInterval(-60), storedAt: now.addingTimeInterval(-60), source: "antigravity.cli")
-        let a = AgyAccount.tag(email: Self.a), b = AgyAccount.tag(email: Self.b)
-        guard case let .bypass(unknown) = SharedCache.evaluateIdleAntigravityCache(
-            record, maxAge: 180, activityURLs: [], currentAccountTag: a, now: now) else { Issue.record("bypass"); return }
-        #expect(unknown == "account_unknown")
-        record.accountTag = b
-        guard case let .bypass(switched) = SharedCache.evaluateIdleAntigravityCache(
-            record, maxAge: 180, activityURLs: [], currentAccountTag: a, now: now) else { Issue.record("bypass"); return }
-        #expect(switched == "account_switched")
-        record.accountTag = a
-        guard case .reuse = SharedCache.evaluateIdleAntigravityCache(
-            record, maxAge: 180, activityURLs: [], currentAccountTag: a, now: now) else { Issue.record("reuse"); return }
-        guard case .reuse = SharedCache.evaluateIdleAntigravityCache(
-            record, maxAge: 180, activityURLs: [], currentAccountTag: nil, now: now) else { Issue.record("reuse"); return }
     }
 
     @Test func accountTagIsStoredButNeverTheEmail() throws {

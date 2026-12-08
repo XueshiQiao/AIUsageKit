@@ -120,11 +120,11 @@ public struct ProviderUsage: Codable, Equatable, Sendable {
     public let accountEmail: String?
     public let windows: [UsageWindow]
     public let fetchedAt: Date
-    /// 是哪条路径取到的，排查问题用。例：`claude.get-usage`、`claude.cache`、`grok.cli`、`antigravity.cli`、
-    /// `antigravity.statusline-file`（旧版本写过 `claude.cli`、`antigravity.cli-https`）。
+    /// 是哪条路径取到的，排查问题用。例：`claude.get-usage`、`claude.cache`、`grok.cli`、`antigravity.cli`
+    /// （旧版本写过 `claude.cli`、`antigravity.cli-https`、`antigravity.statusline-file`）。
     public let source: String
-    /// 这份读数属于 agy 的哪个账号（`AgyAccount.tag`，邮箱摘要），只有 Antigravity 有。库内部用来判断状态行和缓存
-    /// 是不是当前账号的，不参与编码：应用解码出来的 `ProviderUsage` 里它总是 nil。
+    /// 这份读数属于 agy 的哪个账号（`AgyAccount.tag`，邮箱摘要），只有 Antigravity 有。记在缓存里供排查，
+    /// 不参与编码：应用解码出来的 `ProviderUsage` 里它总是 nil。
     var accountTag: String? = nil
 
     enum CodingKeys: String, CodingKey {

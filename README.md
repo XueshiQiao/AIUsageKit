@@ -28,7 +28,7 @@ No third-party dependencies. (Until December 2026 this package wrapped `CodexBar
   | Provider | CLI and how it is asked | Typical duration |
   |---|---|---|
   | `claude` | [Claude Code](https://docs.claude.com/en/docs/claude-code) — a `get_usage` control request to `claude -p --input-format stream-json`, with hooks, MCP servers, tools, skills, updates and the transcript scan turned off. Skipped entirely when Claude Code's own shared reading is under a minute old | 0.2–2 s |
-  | `antigravity` | [Antigravity CLI](https://antigravity.google) — `agy usage --json`. Skipped when agy's status-line file is fresh, or when agy has been idle since the last snapshot — in both cases only for agy's current account (agy can switch Google accounts while older sessions keep the old one; accounts are compared by a SHA-256 digest of the e-mail, never the e-mail) | ~6 s |
+  | `antigravity` | [Antigravity CLI](https://antigravity.google) — `agy usage --json`, every time the cache is older than the caller's `maxAge` (until 2026-12-08 two gates skipped it when agy's status-line file was fresh or agy had been idle, which left the numbers stale) | ~6 s |
   | `grok` | [Grok Build](https://github.com/xai-org/grok-build) — `_x.ai/billing` over `grok agent stdio` | ~3 s |
 
   None of these runs a model turn or spends quota; a reply that shows a model turn is treated as a failure. A provider whose CLI is missing or signed out returns an error; the others are unaffected.
@@ -170,11 +170,11 @@ cargo run --bin aiusage -- --json                 # same arguments and output as
 | Field | Meaning |
 |---|---|
 | `provider` | `.claude` / `.antigravity` / `.grok` |
-| `plan` | Subscription tier, e.g. `Max`, `SuperGrok`, `Google AI Pro` (Antigravity's only from its status line) |
+| `plan` | Subscription tier, e.g. `Max`, `SuperGrok`, `Google AI Pro` (none for Antigravity: `agy usage` does not report one) |
 | `accountEmail` | Always `nil` now; kept for source compatibility |
 | `windows` | `[UsageWindow]`, stable order: 5-hour before weekly; for Antigravity the provider's own order |
 | `fetchedAt` | When the provider produced these numbers (for Claude, when Claude Code made the reading) |
-| `source` | Which path produced it (debugging): `claude.get-usage`, `claude.cache`, `antigravity.cli`, `antigravity.statusline-file`, `grok.cli` |
+| `source` | Which path produced it (debugging): `claude.get-usage`, `claude.cache`, `antigravity.cli`, `grok.cli` |
 
 `UsageWindow`
 

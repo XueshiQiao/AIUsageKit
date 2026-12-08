@@ -188,6 +188,14 @@ AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_NONINTERACTIVE_HEADLESS=true AGY_CLI_IN
 - 没登录时（拿一个空目录当 HOME 来模拟）：1.2 秒就以退出码 1 结束，stdout 是空的，stderr 是 `Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.`；`--log-file` 写的日志里没有能用来判断没登录的话。原来判断没登录用的 `authentication required` 不会出现，所以把 `please sign in` 也算作没登录，两句都保留。
 - 那句话打印完 agy 马上退出，读取的代码必须在子进程退出后接着把 stderr 读完，否则会漏掉这句话，报成「agy gave no usage report」。Rust 版原来就有这个问题：去掉补读的代码后，假 agy 的测试每次都失败。Swift 版原来每一轮同时检查 stdout 和 stderr，真实的 agy 碰不上；为了防「stdout 先关、过一会儿才写 stderr」的程序，也加了补读（最多 1 秒）。两边的测试都用一个先关 stdout、0.2 秒后才写那句话的假 agy，去掉补读的代码就失败。
 
+### 4.8 去掉两道不启动 agy 的门控（2026-12-08，机主决定）
+
+**现象**：手机上的用量显示「51m ago」。Claude 和 Grok 的数字是两分钟前读的，Antigravity 的停在 16:11；手机标题显示的是几家里最旧的时间。
+
+**原因**：从 16:11 到 17:04，每 5 分钟一次的刷新都被第 2 步门控拦下（日志里是 `IDLE_REUSE action=skip_agy cacheAge=3116s`）：这台 Mac 上的 agy 对话记录没变过，门控就认为额度不会变，复用快照，而且按设计不更新快照的时间。于是数字其实核对过，看起来却像没在刷新。另外这道门控只看这台 Mac 上的 agy，同一个账号在别的机器上用掉的额度，它看不出来。
+
+**决定**：两道门控都是读 agy 又慢又不可靠的时候留下的（见 4.2）。有了 agy 自己的 `agy usage`（4.7）以后，它们只会让数字变旧，所以第 1 步（状态行文件）和第 2 步（闲置复用）都去掉。缓存超过调用方给的 `maxAge` 就运行一次 `agy usage --json`，大约 6 秒，不开始对话。调用方最多每 5 分钟问一次，而且只在有人看着的时候问，机主接受这个代价。为当前账号服务的那套判断（读 agy 日志找最近一次登录）只有这两道门控在用，一起去掉；读数属于哪个账号仍然从我们给 agy 的 `--log-file` 里读出来，记在快照上。`agy usage` 的结果里没有套餐名称，所以 Antigravity 不再有 `plan`。
+
 ## 5. 已决定的事
 
 - Swift 版的 Claude 改为 `get_usage` 控制请求（见 2.2），不再用伪终端（用户 2026-12-01 同意改 Claude；`get_usage` 的具体参数是之后测出来的）。

@@ -140,17 +140,8 @@ public enum AIUsage {
         maxAge: TimeInterval,
         timeout: TimeInterval,
         baseDirectory: URL?,
-        statusLineURL: URL? = nil,
-        antigravityActivityURLs: [URL]? = nil,
-        agyLogDirectory: URL? = nil,
         liveFetcher: @Sendable @escaping () async throws -> ProviderUsage
     ) async throws -> ProviderUsage {
-        let resolvedStatusLineURL = statusLineURL
-            ?? (baseDirectory == nil ? SharedCache.defaultAntigravityStatusLineURL : nil)
-        let resolvedActivityURLs = antigravityActivityURLs
-            ?? (baseDirectory == nil ? SharedCache.defaultAntigravityActivityURLs : [])
-        let resolvedAgyLogDirectory = agyLogDirectory
-            ?? (baseDirectory == nil ? AgyAccount.defaultLogDirectory : nil)
         let requestStart = Date()
         UsageLogger.log(
             provider,
@@ -211,7 +202,7 @@ public enum AIUsage {
                 throw AIUsageError(provider: provider, message: "lock acquisition timed out", kind: .timeout)
             }
 
-            // Step 3: 拿到锁后的 Double-Check 与多级快路门控
+            // Step 3: 拿到锁后的 Double-Check 与失败退避
             let afterLockNow = Date()
             let record = SharedCache.readRecord(for: provider, baseDirectory: baseDirectory)
             if let record {
@@ -257,57 +248,6 @@ public enum AIUsage {
                 }
             }
 
-            // 3c. Antigravity 第 1 层快路：本地状态行快照（/tmp/agy_statusline_input.json）
-            // 状态行在 max(maxAge, 300) 秒内、或比缓存 storedAt 更新，且所有桶均未过重置时间时，0ms 直接采纳并落盘广播。
-            var statuslineMissReason = "not_checked"
-            // agy 当前账号：两道门控都只认当前账号的数据（见 `AgyAccount`）。
-            let currentAgyAccount = provider == .antigravity
-                ? resolvedAgyLogDirectory.flatMap { AgyAccount.current(logDirectory: $0, now: afterLockNow) }
-                : nil
-            if provider == .antigravity {
-                if let statusLineURL = resolvedStatusLineURL {
-                    let slEvalStart = Date()
-                    switch SharedCache.evaluateAntigravityStatusLine(
-                        maxAge: maxAge,
-                        cachedStoredAt: record?.storedAt,
-                        cachedAccountTag: record?.accountTag,
-                        currentAccountTag: currentAgyAccount,
-                        fileURL: statusLineURL,
-                        now: afterLockNow
-                    ) {
-                    case let .hit(fast, trigger, fileAge):
-                        let elapsedMs = Int(Date().timeIntervalSince(slEvalStart) * 1000)
-                        SharedCache.writeSuccess(fast, now: afterLockNow, baseDirectory: baseDirectory)
-                        let planTag = fast.plan.map { "\"\($0)\"" } ?? "none"
-                        UsageLogger.log(
-                            provider,
-                            event: "STATUSLINE_HIT",
-                            fields: [
-                                ("trigger", trigger),
-                                ("fileAge", String(format: "%.1fs", fileAge)),
-                                ("plan", planTag),
-                                ("elapsedMs", "\(elapsedMs)"),
-                                ("windows", UsageLogger.windowsSummary(fast.windows)),
-                            ],
-                            baseDirectory: baseDirectory
-                        )
-                        UsageLogger.log(
-                            provider,
-                            event: "CACHE_WRITE",
-                            fields: [("file", "\(provider.rawValue).json")],
-                            baseDirectory: baseDirectory
-                        )
-                        fileLock.unlock(baseDirectory: baseDirectory)
-                        SharedCache.postUpdateNotification(for: provider, baseDirectory: baseDirectory)
-                        return fast
-                    case let .miss(reason):
-                        statuslineMissReason = reason
-                    }
-                } else {
-                    statuslineMissReason = "disabled"
-                }
-            }
-
             // 3d. 失败退避保护（非强制刷新时，如果前一个进程刚刚试过且失败了，在 retryAfter 之前不再连续冲击 CLI）
             if maxAge > 0,
                let record,
@@ -332,54 +272,21 @@ public enum AIUsage {
                 )
             }
 
-            // 3e. Antigravity 第 2 层门控：全局会话汇总库闲置「零启动」复用
-            // 满足闲置条件时直接 0ms 返回缓存快照（不覆盖 storedAt，以便 60m 兜底计时正常推进）。
+            // Antigravity 每次都真跑 `agy usage --json`：原来的两道「零启动」门控（状态行文件、闲置复用）
+            // 会让数字一直停在旧时间，2026-12-08 按所有者的决定去掉（见 Rust `antigravity.rs` 开头）。
             if provider == .antigravity {
-                let idleEvalStart = Date()
-                switch SharedCache.evaluateIdleAntigravityCache(
-                    record,
-                    maxAge: maxAge,
-                    activityURLs: resolvedActivityURLs,
-                    currentAccountTag: currentAgyAccount,
-                    now: afterLockNow
-                ) {
-                case let .reuse(idleUsage, cacheAge, summaryDelta, latestFile, nextResetIn):
-                    let elapsedMs = Int(Date().timeIntervalSince(idleEvalStart) * 1000)
-                    let deltaStr = summaryDelta.map { String(format: "%+.1fs", $0) } ?? "no_files"
-                    let fileStr = latestFile ?? "none"
-                    let resetStr = nextResetIn.map { String(format: "%.0fs", $0) } ?? "none"
-                    UsageLogger.log(
-                        provider,
-                        event: "IDLE_REUSE",
-                        fields: [
-                            ("action", "skip_agy"),
-                            ("cacheAge", String(format: "%.1fs", cacheAge)),
-                            ("summaryDbMtimeDelta", deltaStr),
-                            ("summaryFile", fileStr),
-                            ("nextResetIn", resetStr),
-                            ("elapsedMs", "\(elapsedMs)"),
-                            ("windows", UsageLogger.windowsSummary(idleUsage.windows)),
-                        ],
-                        baseDirectory: baseDirectory
-                    )
-                    fileLock.unlock(baseDirectory: baseDirectory)
-                    return idleUsage
-                case let .bypass(liveReason):
-                    let stripped = Self.strippedSSHVariableNames()
-                    let strippedTag = stripped.isEmpty ? "none" : stripped.joined(separator: ",")
-                    let timeoutCap = Int(Self.effectiveLiveTimeout(for: provider, requested: timeout))
-                    UsageLogger.log(
-                        provider,
-                        event: "LIVE_SPAWN_REASON",
-                        fields: [
-                            ("reason", liveReason),
-                            ("statusline", statuslineMissReason),
-                            ("sshVarsStripped", strippedTag),
-                            ("timeoutCap", "\(timeoutCap)s"),
-                        ],
-                        baseDirectory: baseDirectory
-                    )
-                }
+                let stripped = Self.strippedSSHVariableNames()
+                let strippedTag = stripped.isEmpty ? "none" : stripped.joined(separator: ",")
+                let timeoutCap = Int(Self.effectiveLiveTimeout(for: provider, requested: timeout))
+                UsageLogger.log(
+                    provider,
+                    event: "LIVE_SPAWN",
+                    fields: [
+                        ("sshVarsStripped", strippedTag),
+                        ("timeoutCap", "\(timeoutCap)s"),
+                    ],
+                    baseDirectory: baseDirectory
+                )
             }
 
             // Step 4: 真正执行取数（期间禁用 App Nap，防止持锁睡死）
@@ -564,7 +471,7 @@ public enum AIUsage {
 
     /// 每家固定走的路径。都是调各家自己的命令行，凭据和 token 刷新都交给它们：
     /// - Claude：`claude` 的 `get_usage` 控制请求（`ClaudeProbe`）；
-    /// - Antigravity：`agy usage --json`（`AntigravityProbe`），只在两道零启动门控都没拦住时运行；
+    /// - Antigravity：`agy usage --json`（`AntigravityProbe`），缓存不够新时每次都运行；
     /// - Grok：`grok agent stdio` 上的 `_x.ai/billing`（`GrokProbe`）。
     private static func fetchUnbounded(_ provider: AIProvider, timeout: TimeInterval) async throws -> ProviderUsage {
         let env = self.environment()
